@@ -18,6 +18,8 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
 
+from mcp.types import ToolAnnotations
+
 from agy_bus import db
 
 # Strictly log to stderr + log file so stdout stays clean for stdio JSON-RPC frames.
@@ -59,7 +61,10 @@ def _read_log_tail(log_path: str, tail_lines: int) -> str:
         return f"(failed to read log file: {exc})"
 
 
-@mcp.tool(structured_output=False)
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+)
 def enqueue_task(
     prompt: str,
     cwd: str,
@@ -115,7 +120,10 @@ def enqueue_task(
     }
 
 
-@mcp.tool(structured_output=False)
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+)
 def get_task_status(
     task_id: str,
     include_log_tail: bool = False,
@@ -173,7 +181,10 @@ def get_task_status(
     return response
 
 
-@mcp.tool(structured_output=False)
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+)
 def list_tasks(
     limit: int = 10,
     status: str = "",
@@ -211,7 +222,10 @@ def list_tasks(
     return overview
 
 
-@mcp.tool(structured_output=False)
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+)
 def cancel_task(task_id: str) -> dict[str, Any]:
     """取消尚处于 pending 状态的任务（已在运行或已结束的任务无法取消）。
     Cancel a task that is still in 'pending' status.
