@@ -40,33 +40,35 @@ Gemini Desktop (Local MCP Sandbox)
 - [`uv`](https://docs.astral.sh/uv/)（`brew install uv`）
 - 已登录的 [`agy` CLI](https://antigravity.google)（已在 `agy 1.5.21` 实测验证）
 
-### 第 1 步：克隆到 Gemini 已连接文件夹并运行安装脚本
+### 第 1 步：在 Gemini 已连接文件夹一键安装
 
-> **重要**：请把仓库克隆到你在 Gemini 客户端中已授权的 **Connected Folder** 内（这样无需开启全盘文件访问权限）。
+> **重要**：请先进入你在 Gemini 客户端中已授权的 **Connected Folder**（这样无需开启全盘文件访问权限）。安装脚本会自动拉取代码到当前目录下的 `agy-bus/`（也可通过 `--dir <路径>` 或 `AGY_BUS_INSTALL_DIR` 自定义目录）。
 
 ```bash
 cd <你的-Gemini-已连接文件夹>
-git clone https://github.com/backtomyfuture/agy-bus.git
-cd agy-bus
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
 ```
 
-`./install.sh` 会自动完成以下工作：
+或者直接一步安装并启动后台常驻服务（推荐），以及后续卸载服务：
 
+```bash
+# 一键安装并启动 macOS LaunchAgent 后台常驻服务（支持开机自启）
+curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --service
+
+# 停止并移除 macOS LaunchAgent 后台服务
+curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --uninstall-service
+```
+
+安装脚本会自动完成以下工作：
+
+- 自动拉取或更新 `agy-bus` 源码（支持 `git` 与无 `git` 环境的 tarball 下载）；
 - 安装依赖并构建 `.venv` 虚拟环境；
 - 运行离线自检测试（`uv run --offline pytest -q`）；
 - 生成本机 `LaunchAgent` 配置文件，并自动将 MCP 命令路径复制到剪贴板（可直接 `Cmd+V` 粘贴）。
 
-如需直接安装并启动后台常驻服务，或后续卸载：
-
-```bash
-./install.sh --service             # 安装并启动 macOS LaunchAgent（支持开机自启）
-./install.sh --uninstall-service   # 停止并移除 macOS LaunchAgent
-```
-
 ### 第 2 步：在 Gemini 桌面客户端添加 Local MCP
 
-打开 Gemini 客户端 **Task 模式 → Connected Apps → Local MCP**，填入以下信息（Command 在运行 `./install.sh` 后已自动复制）：
+打开 Gemini 客户端 **Task 模式 → Connected Apps → Local MCP**，填入以下信息（Command 在运行安装脚本后已自动复制）：
 
 | 配置项 | 填写内容 |
 | --- | --- |
@@ -79,7 +81,11 @@ cd agy-bus
 
 ### 第 3 步：启动后台 Worker（二选一）
 
-- **后台常驻（推荐）**：直接运行 `./install.sh --service`（卸载执行 `./install.sh --uninstall-service`）。
+- **后台常驻（推荐）**：如果第 1 步未加 `--service`，可运行：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --service
+  ```
+  （卸载执行 `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --uninstall-service`，也可在本地目录执行 `./install.sh --service` / `./install.sh --uninstall-service`。）
 - **前台试跑**：在常规终端执行：
   ```bash
   <项目绝对路径>/.venv/bin/agy-bus-worker

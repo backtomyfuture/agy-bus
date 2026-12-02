@@ -1,12 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_URL="https://github.com/backtomyfuture/agy-bus.git"
+TARBALL_URL="https://github.com/backtomyfuture/agy-bus/archive/refs/heads/main.tar.gz"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 PLIST_LABEL="com.local.agy-bus.worker"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 LAUNCH_PLIST="$LAUNCH_AGENTS_DIR/$PLIST_LABEL.plist"
+
+usage() {
+  cat <<'EOF'
+用法:
+  install.sh [选项]
+  curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- [选项]
+
+选项:
+  --dir <path>         指定安装目录（默认：$PWD/agy-bus，或环境变量 AGY_BUS_INSTALL_DIR）
+  --service            安装并启动 macOS LaunchAgent 后台常驻 Worker（开机自启）
+  --uninstall-service  停止并移除 macOS LaunchAgent 后台服务
+  -h, --help           显示本帮助信息
+EOF
+}
 
 find_bin() {
   local name="$1"
@@ -23,7 +38,67 @@ find_bin() {
   return 1
 }
 
-if [[ "${1:-}" == "--uninstall-service" ]]; then
+resolve_abs_path() {
+  local p="$1"
+  if [[ "$p" == "~"* ]]; then
+    p="${p/#\~/$HOME}"
+  fi
+  if [[ -d "$p" ]]; then
+    (cd "$p" && pwd)
+  else
+    local parent base
+    parent="$(dirname "$p")"
+    base="$(basename "$p")"
+    mkdir -p "$parent"
+    echo "$(cd "$parent" && pwd)/$base"
+  fi
+}
+
+INSTALL_DIR="${AGY_BUS_INSTALL_DIR:-}"
+WITH_SERVICE=0
+UNINSTALL_SERVICE=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dir)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "❌ --dir 需要提供路径参数" >&2
+        usage >&2
+        exit 1
+      fi
+      INSTALL_DIR="$2"
+      shift 2
+      ;;
+    --dir=*)
+      INSTALL_DIR="${1#--dir=}"
+      if [[ -z "$INSTALL_DIR" ]]; then
+        echo "❌ --dir 需要提供路径参数" >&2
+        usage >&2
+        exit 1
+      fi
+      shift
+      ;;
+    --service)
+      WITH_SERVICE=1
+      shift
+      ;;
+    --uninstall-service)
+      UNINSTALL_SERVICE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "❌ 未知参数：$1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$UNINSTALL_SERVICE" -eq 1 ]]; then
   if [[ -f "$LAUNCH_PLIST" ]]; then
     launchctl unload -w "$LAUNCH_PLIST" 2>/dev/null || true
     rm -f "$LAUNCH_PLIST"
@@ -46,10 +121,49 @@ if [[ -z "$AGY_BIN" ]]; then
   AGY_BIN="/opt/homebrew/bin/agy"
 fi
 
-echo "==> [1/2] 安装依赖并构建虚拟环境..."
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
+SCRIPT_DIR=""
+if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+fi
+
+NEED_FETCH=0
+if [[ -n "$INSTALL_DIR" ]]; then
+  PROJECT_DIR="$(resolve_abs_path "$INSTALL_DIR")"
+  if [[ -z "$SCRIPT_DIR" || ! -f "$SCRIPT_DIR/pyproject.toml" || "$PROJECT_DIR" != "$SCRIPT_DIR" ]]; then
+    NEED_FETCH=1
+  fi
+elif [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/pyproject.toml" ]]; then
+  PROJECT_DIR="$SCRIPT_DIR"
+else
+  PROJECT_DIR="$(resolve_abs_path "$PWD/agy-bus")"
+  NEED_FETCH=1
+fi
+
+if [[ "$NEED_FETCH" -eq 1 ]]; then
+  echo "==> [1/3] 获取 agy-bus 源码到 $PROJECT_DIR..."
+  GIT_BIN="$(find_bin git || true)"
+  if [[ -d "$PROJECT_DIR/.git" && -n "$GIT_BIN" ]]; then
+    "$GIT_BIN" -C "$PROJECT_DIR" pull --ff-only
+  elif [[ -f "$PROJECT_DIR/pyproject.toml" ]]; then
+    curl -fsSL "$TARBALL_URL" | tar -xz -C "$PROJECT_DIR" --strip-components=1
+  elif [[ -n "$GIT_BIN" ]]; then
+    "$GIT_BIN" clone --depth 1 "$REPO_URL" "$PROJECT_DIR"
+  else
+    mkdir -p "$PROJECT_DIR"
+    curl -fsSL "$TARBALL_URL" | tar -xz -C "$PROJECT_DIR" --strip-components=1
+  fi
+  STEP_SYNC="2/3"
+  STEP_TEST="3/3"
+else
+  STEP_SYNC="1/2"
+  STEP_TEST="2/2"
+fi
+
+echo "==> [$STEP_SYNC] 安装依赖并构建虚拟环境..."
 "$UV_BIN" --directory "$PROJECT_DIR" sync
 
-echo "==> [2/2] 运行自检测试..."
+echo "==> [$STEP_TEST] 运行自检测试..."
 "$UV_BIN" --directory "$PROJECT_DIR" run --offline pytest -q
 
 mkdir -p "$PROJECT_DIR/.agy_bus/logs"
@@ -63,7 +177,7 @@ sed \
 MCP_CMD="$PROJECT_DIR/.venv/bin/agy-bus-mcp"
 WORKER_CMD="$PROJECT_DIR/.venv/bin/agy-bus-worker"
 
-if [[ "${1:-}" == "--service" ]]; then
+if [[ "$WITH_SERVICE" -eq 1 ]]; then
   mkdir -p "$LAUNCH_AGENTS_DIR"
   launchctl unload -w "$LAUNCH_PLIST" 2>/dev/null || true
   cp "$PLIST_LOCAL" "$LAUNCH_PLIST"
@@ -78,16 +192,16 @@ fi
 
 cat <<EOF
 
-✅ agy-bus 安装完成！
+✅ agy-bus 安装完成！（目录：${PROJECT_DIR}）
 
 第 1 步：打开 Gemini 桌面客户端（Task 模式 → Connected Apps → Local MCP）
   - Name:                   agy-bus
   - Description:            Local async task bus for agy CLI
-  - Command:                $MCP_CMD $COPIED_NOTE
+  - Command:                ${MCP_CMD} ${COPIED_NOTE}
   - Allow full file access: 保持不勾选
 
-第 2 步：启动后台 Worker（二选一）
-  - 前台试跑：  $WORKER_CMD
-  - 后台常驻：  ./install.sh --service
-  - 卸载常驻：  ./install.sh --uninstall-service
+第 2 步：启动 / 管理后台 Worker
+  - 前台试跑：  ${WORKER_CMD}
+  - 后台常驻：  ${PROJECT_DIR}/install.sh --service
+  - 卸载常驻：  ${PROJECT_DIR}/install.sh --uninstall-service
 EOF
