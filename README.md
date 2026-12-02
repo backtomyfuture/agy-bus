@@ -49,47 +49,28 @@ cd <你的-Gemini-已连接文件夹>
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
 ```
 
-或者直接一步安装并启动后台常驻服务（推荐），以及后续卸载服务：
-
-```bash
-# 一键安装并启动 macOS LaunchAgent 后台常驻服务（支持开机自启）
-curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --service
-
-# 停止并移除 macOS LaunchAgent 后台服务
-curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --uninstall-service
-```
-
 安装脚本会自动完成以下工作：
 
 - 自动拉取或更新 `agy-bus` 源码（支持 `git` 与无 `git` 环境的 tarball 下载）；
 - 安装依赖并构建 `.venv` 虚拟环境；
 - 运行离线自检测试（`uv run --offline pytest -q`）；
-- 生成本机 `LaunchAgent` 配置文件，并自动将 MCP 命令路径复制到剪贴板（可直接 `Cmd+V` 粘贴）。
+- 自动安装并启动 macOS `LaunchAgent` 后台常驻 Worker（支持开机自启；如需跳过可追加 `--no-service`）；
+- 自动将 MCP 命令路径复制到剪贴板（可直接 `Cmd + V` 粘贴）。
 
 ### 第 2 步：在 Gemini 桌面客户端添加 Local MCP
 
-打开 Gemini 客户端 **Task 模式 → Connected Apps → Local MCP**，填入以下信息（Command 在运行安装脚本后已自动复制）：
+打开 Gemini 客户端 **Task 模式 → Connected Apps → Local MCP**，将已自动复制的命令直接 `Cmd + V` 粘贴到 **Command**，保持 **Allow full file access** 不勾选即可立即使用：
 
 | 配置项 | 填写内容 |
 | --- | --- |
 | **Name** | `agy-bus` |
 | **Description** | `Local async task bus for agy CLI` |
-| **Command** | `<项目绝对路径>/.venv/bin/agy-bus-mcp` |
+| **Command** | `Cmd + V` 粘贴（`<项目绝对路径>/.venv/bin/agy-bus-mcp`） |
 | **Allow full file access** | **保持不勾选** |
 
 > **为什么不填 `uv run`？** 在未勾选 `Allow full file access` 的沙箱中，`uv` 会尝试访问 `~/.cache/uv` 而被拦截；直接指向 `.venv/bin/agy-bus-mcp` 可免去 `uv` 依赖且毫秒级握手。
 
-### 第 3 步：启动后台 Worker（二选一）
-
-- **后台常驻（推荐）**：如果第 1 步未加 `--service`，可运行：
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --service
-  ```
-  （卸载执行 `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --uninstall-service`，也可在本地目录执行 `./install.sh --service` / `./install.sh --uninstall-service`。）
-- **前台试跑**：在常规终端执行：
-  ```bash
-  <项目绝对路径>/.venv/bin/agy-bus-worker
-  ```
+> 卸载后台服务：`curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --uninstall`
 
 ## MCP 工具列表
 

@@ -16,10 +16,12 @@ usage() {
   curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- [选项]
 
 选项:
-  --dir <path>         指定安装目录（默认：$PWD/agy-bus，或环境变量 AGY_BUS_INSTALL_DIR）
-  --service            安装并启动 macOS LaunchAgent 后台常驻 Worker（开机自启）
-  --uninstall-service  停止并移除 macOS LaunchAgent 后台服务
-  -h, --help           显示本帮助信息
+  --dir <path>                 指定安装目录（默认：$PWD/agy-bus，或环境变量 AGY_BUS_INSTALL_DIR）
+  --no-service                 仅安装依赖与测试，不安装/启动 macOS LaunchAgent 后台服务
+  --service                    安装并启动 macOS LaunchAgent 后台服务（默认已开启，保留兼容）
+  --uninstall, --uninstall-service
+                               停止并移除 macOS LaunchAgent 后台服务
+  -h, --help                   显示本帮助信息
 EOF
 }
 
@@ -55,7 +57,7 @@ resolve_abs_path() {
 }
 
 INSTALL_DIR="${AGY_BUS_INSTALL_DIR:-}"
-WITH_SERVICE=0
+INSTALL_SERVICE=1
 UNINSTALL_SERVICE=0
 
 while [[ $# -gt 0 ]]; do
@@ -79,10 +81,13 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --service)
-      WITH_SERVICE=1
       shift
       ;;
-    --uninstall-service)
+    --no-service)
+      INSTALL_SERVICE=0
+      shift
+      ;;
+    --uninstall|--uninstall-service)
       UNINSTALL_SERVICE=1
       shift
       ;;
@@ -177,12 +182,11 @@ sed \
 MCP_CMD="$PROJECT_DIR/.venv/bin/agy-bus-mcp"
 WORKER_CMD="$PROJECT_DIR/.venv/bin/agy-bus-worker"
 
-if [[ "$WITH_SERVICE" -eq 1 ]]; then
+if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
   mkdir -p "$LAUNCH_AGENTS_DIR"
   launchctl unload -w "$LAUNCH_PLIST" 2>/dev/null || true
   cp "$PLIST_LOCAL" "$LAUNCH_PLIST"
   launchctl load -w "$LAUNCH_PLIST"
-  echo "✅ 后台常驻 Worker 服务已启动（开机自启）：$LAUNCH_PLIST"
 fi
 
 COPIED_NOTE=""
@@ -190,18 +194,31 @@ if command -v pbcopy >/dev/null 2>&1; then
   printf "%s" "$MCP_CMD" | pbcopy && COPIED_NOTE="（已自动复制到剪贴板，直接 Cmd+V 即可）"
 fi
 
-cat <<EOF
+if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
+  cat <<EOF
 
-✅ agy-bus 安装完成！（目录：${PROJECT_DIR}）
+✅ agy-bus 安装完成，后台常驻 Worker 服务已在运行！（目录：${PROJECT_DIR}，开机自启）
 
-第 1 步：打开 Gemini 桌面客户端（Task 模式 → Connected Apps → Local MCP）
+仅剩最后 1 步：打开 Gemini 桌面客户端（Task 模式 → Connected Apps → Local MCP）
   - Name:                   agy-bus
   - Description:            Local async task bus for agy CLI
   - Command:                ${MCP_CMD} ${COPIED_NOTE}
   - Allow full file access: 保持不勾选
 
-第 2 步：启动 / 管理后台 Worker
-  - 前台试跑：  ${WORKER_CMD}
-  - 后台常驻：  ${PROJECT_DIR}/install.sh --service
-  - 卸载常驻：  ${PROJECT_DIR}/install.sh --uninstall-service
+如需卸载后台服务：${PROJECT_DIR}/install.sh --uninstall
 EOF
+else
+  cat <<EOF
+
+✅ agy-bus 安装完成（已跳过后台服务，目录：${PROJECT_DIR}）
+
+仅剩最后 1 步：打开 Gemini 桌面客户端（Task 模式 → Connected Apps → Local MCP）
+  - Name:                   agy-bus
+  - Description:            Local async task bus for agy CLI
+  - Command:                ${MCP_CMD} ${COPIED_NOTE}
+  - Allow full file access: 保持不勾选
+
+前台试跑 Worker：${WORKER_CMD}
+如需安装并启动后台服务：${PROJECT_DIR}/install.sh
+EOF
+fi
