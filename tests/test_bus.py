@@ -373,6 +373,8 @@ def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
         proc.stdin.flush()
 
         tools_line = proc.stdout.readline()
+        assert "anyOf" not in tools_line
+        assert "outputSchema" not in tools_line
         tools_resp = json.loads(tools_line)
         assert tools_resp["id"] == 2
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
@@ -381,3 +383,56 @@ def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
         proc.stdin.close()
         proc.terminate()
         proc.wait(timeout=5)
+
+
+def test_extended_agy_flags_and_wait_seconds(tmp_path: Path, mock_agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify model/effort/agent/add_dirs CLI flags and get_task_status(wait_seconds=...)."""
+    from agy_bus.worker import build_agy_command
+
+    bus_dir = tmp_path / "bus_ext"
+    repo = tmp_path / "repo"
+    extra = tmp_path / "extra_dir"
+    repo.mkdir()
+    extra.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+
+    enq = mcp_server.enqueue_task(
+        prompt="fmt=json sleep=0.2",
+        cwd=str(repo),
+        mode="auto",
+        use_sandbox=False,
+        model="gemini-2.5-pro",
+        effort="high",
+        agent="coder",
+        add_dirs=[str(extra)],
+    )
+    task = db.get_task(enq["task_id"], bus_dir=bus_dir)
+    assert task is not None
+    cmd = build_agy_command(task, str(mock_agy))
+    assert "--model" in cmd and "gemini-2.5-pro" in cmd
+    assert "--effort" in cmd and "high" in cmd
+    assert "--agent" in cmd and "coder" in cmd
+    assert "--add-dir" in cmd and str(extra.resolve()) in cmd
+    assert "--sandbox" not in cmd
+
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            agy_bin=str(mock_agy),
+            poll_interval=0.05,
+            max_workers=1,
+            task_timeout=10,
+            notify=False,
+        )
+    )
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        st = mcp_server.get_task_status(enq["task_id"], wait_seconds=5)
+        assert st["status"] == "done"
+        assert st["model"] == "gemini-2.5-pro"
+        assert st["effort"] == "high"
+        assert st["agent"] == "coder"
+    finally:
+        worker.stop()
+        thread.join(timeout=5)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
@@ -12,6 +13,7 @@ from typing import Any, Iterable
 
 VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled")
 VALID_MODES = ("accept-edits", "auto", "plan")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 def utc_now_iso() -> str:
@@ -72,6 +74,20 @@ def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Add newer optional columns to existing bus.db files safely."""
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
+    migrations = (
+        ("model", "TEXT"),
+        ("effort", "TEXT"),
+        ("agent", "TEXT"),
+        ("add_dirs", "TEXT"),
+    )
+    for col, col_type in migrations:
+        if col not in existing:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type};")
+
+
 def init_db(bus_dir: str | Path | None = None) -> Path:
     """Ensure bus directories and the tasks table exist."""
     conn = connect_db(bus_dir)
@@ -85,6 +101,10 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                 mode TEXT NOT NULL DEFAULT 'accept-edits',
                 use_sandbox INTEGER NOT NULL DEFAULT 1,
                 conversation_id TEXT,
+                model TEXT,
+                effort TEXT,
+                agent TEXT,
+                add_dirs TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
                 exit_code INTEGER,
                 summary TEXT,
@@ -94,6 +114,7 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
             );
             """
         )
+        _migrate_schema(conn)
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_tasks_status_created
@@ -108,6 +129,14 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     data["use_sandbox"] = bool(data["use_sandbox"])
+    raw_dirs = data.get("add_dirs")
+    if isinstance(raw_dirs, str) and raw_dirs:
+        try:
+            data["add_dirs"] = json.loads(raw_dirs)
+        except json.JSONDecodeError:
+            data["add_dirs"] = []
+    else:
+        data["add_dirs"] = []
     return data
 
 
@@ -117,6 +146,10 @@ def enqueue_task(
     mode: str = "accept-edits",
     use_sandbox: bool = True,
     conversation_id: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    agent: str | None = None,
+    add_dirs: Iterable[str] | None = None,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate inputs and enqueue a new pending task."""
@@ -126,6 +159,15 @@ def enqueue_task(
         raise ValueError("cwd must be a non-empty directory path")
     if mode not in VALID_MODES:
         raise ValueError(f"mode must be one of {VALID_MODES}, got: {mode!r}")
+
+    clean_effort = effort.strip() if effort and effort.strip() else None
+    if clean_effort is not None and clean_effort not in VALID_EFFORTS:
+        raise ValueError(f"effort must be one of {VALID_EFFORTS}, got: {effort!r}")
+
+    clean_model = model.strip() if model and model.strip() else None
+    clean_agent = agent.strip() if agent and agent.strip() else None
+    clean_dirs = [canonicalize_cwd(d) for d in (add_dirs or ()) if d and d.strip()]
+    dirs_json = json.dumps(clean_dirs, ensure_ascii=False) if clean_dirs else None
 
     normalized_cwd = canonicalize_cwd(cwd)
     init_db(bus_dir)
@@ -142,8 +184,9 @@ def enqueue_task(
             """
             INSERT INTO tasks (
                 id, prompt, cwd, mode, use_sandbox, conversation_id,
+                model, effort, agent, add_dirs,
                 status, exit_code, summary, log_path, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?);
             """,
             (
                 task_id,
@@ -152,6 +195,10 @@ def enqueue_task(
                 mode,
                 1 if use_sandbox else 0,
                 clean_conv_id,
+                clean_model,
+                clean_effort,
+                clean_agent,
+                dirs_json,
                 log_path,
                 now,
                 now,
@@ -172,6 +219,10 @@ def enqueue_task(
         "mode": mode,
         "use_sandbox": bool(use_sandbox),
         "conversation_id": clean_conv_id,
+        "model": clean_model,
+        "effort": clean_effort,
+        "agent": clean_agent,
+        "add_dirs": clean_dirs,
         "created_at": now,
     }
 

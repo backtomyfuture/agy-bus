@@ -201,6 +201,18 @@ def build_agy_command(task: dict[str, Any], agy_bin: str) -> list[str]:
     conv_id = task.get("conversation_id")
     if conv_id:
         cmd.extend(["--conversation", str(conv_id)])
+    model = task.get("model")
+    if model:
+        cmd.extend(["--model", str(model)])
+    effort = task.get("effort")
+    if effort:
+        cmd.extend(["--effort", str(effort)])
+    agent = task.get("agent")
+    if agent:
+        cmd.extend(["--agent", str(agent)])
+    for extra_dir in task.get("add_dirs") or ():
+        if extra_dir:
+            cmd.extend(["--add-dir", str(extra_dir)])
     return cmd
 
 
