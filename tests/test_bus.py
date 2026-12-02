@@ -24,6 +24,19 @@ import time
 from pathlib import Path
 
 args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 1.5.21-mock")
+    sys.exit(0)
+if args == ["models"]:
+    print("gemini-2.5-pro\ngemini-2.5-flash")
+    sys.exit(0)
+if args == ["agents"]:
+    print("default\ncoder\nreviewer")
+    sys.exit(0)
+if args == ["usage"]:
+    print("quota: ok")
+    sys.exit(0)
+
 prompt = ""
 mode = ""
 output_format = ""
@@ -53,11 +66,11 @@ for token in prompt.split():
         k, v = token.split("=", 1)
         cfg[k] = v
 
-start_ts = time.monotonic()
+start_ts = time.time()
 sleep_sec = float(cfg.get("sleep", "0"))
 if sleep_sec > 0:
     time.sleep(sleep_sec)
-end_ts = time.monotonic()
+end_ts = time.time()
 
 if "trace" in cfg:
     trace_file = Path(cfg["trace"])
@@ -314,6 +327,7 @@ def test_mcp_tools_direct_and_log_tail(tmp_path: Path, monkeypatch: pytest.Monke
     st_no_tail = mcp_server.get_task_status(enq["task_id"], include_log_tail=False)
     assert st_no_tail["found"] is True
     assert "log_tail" not in st_no_tail
+    assert "hint" in st_no_tail
 
     st_tail = mcp_server.get_task_status(enq["task_id"], include_log_tail=True, tail_lines=2)
     assert st_tail["log_tail"] == "line2\nline3\n"
@@ -334,7 +348,7 @@ def test_parse_agy_output_plain_text_fallback() -> None:
 
 
 def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
-    """Verify stdio JSON-RPC initialize + tools/list returns all 4 tools with clean stdout."""
+    """Verify stdio JSON-RPC initialize + tools/list returns all 5 tools with clean stdout."""
     bus_dir = tmp_path / "bus_stdio"
     env = os.environ.copy()
     env["AGY_BUS_DIR"] = str(bus_dir)
@@ -367,6 +381,7 @@ def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
         init_resp = json.loads(init_line)
         assert init_resp["id"] == 1
         assert "result" in init_resp
+        assert "instructions" in init_resp["result"]
 
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n")
@@ -378,15 +393,25 @@ def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
         tools_resp = json.loads(tools_line)
         assert tools_resp["id"] == 2
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
-        assert tool_names == {"enqueue_task", "get_task_status", "list_tasks", "cancel_task"}
+        assert tool_names == {
+            "enqueue_task",
+            "get_task_status",
+            "list_tasks",
+            "cancel_task",
+            "get_agy_capabilities",
+        }
     finally:
         proc.stdin.close()
         proc.terminate()
         proc.wait(timeout=5)
 
 
-def test_extended_agy_flags_and_wait_seconds(tmp_path: Path, mock_agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify model/effort/agent/add_dirs CLI flags and get_task_status(wait_seconds=...)."""
+def test_extended_agy_flags_capabilities_and_wait_seconds(
+    tmp_path: Path,
+    mock_agy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify full agy CLI flags, skip_permissions guard, capabilities cache, and wait_seconds."""
     from agy_bus.worker import build_agy_command
 
     bus_dir = tmp_path / "bus_ext"
@@ -396,24 +421,59 @@ def test_extended_agy_flags_and_wait_seconds(tmp_path: Path, mock_agy: Path, mon
     extra.mkdir()
     monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
 
+    schema_str = json.dumps({"type": "object", "properties": {"ok": {"type": "boolean"}}})
+    settings_str = json.dumps({"agentMode": "auto"})
+
     enq = mcp_server.enqueue_task(
         prompt="fmt=json sleep=0.2",
         cwd=str(repo),
         mode="auto",
         use_sandbox=False,
+        continue_latest=True,
         model="gemini-2.5-pro",
         effort="high",
         agent="coder",
         add_dirs=[str(extra)],
+        json_schema=schema_str,
+        timeout_seconds=120,
+        disable_slash_commands=True,
+        settings=settings_str,
+        project="proj-alpha",
+        remote_agent=True,
+        skip_permissions=True,
     )
     task = db.get_task(enq["task_id"], bus_dir=bus_dir)
     assert task is not None
-    cmd = build_agy_command(task, str(mock_agy))
+
+    # Guard: skip_permissions must fail when Worker does not opt in
+    with pytest.raises(PermissionError, match="AGY_ALLOW_SKIP_PERMISSIONS"):
+        build_agy_command(task, str(mock_agy), allow_skip_permissions=False)
+
+    # Allowed when Worker opts in
+    cmd = build_agy_command(task, str(mock_agy), allow_skip_permissions=True)
     assert "--model" in cmd and "gemini-2.5-pro" in cmd
     assert "--effort" in cmd and "high" in cmd
     assert "--agent" in cmd and "coder" in cmd
     assert "--add-dir" in cmd and str(extra.resolve()) in cmd
     assert "--sandbox" not in cmd
+    assert "--continue" in cmd
+    assert "--json-schema" in cmd and schema_str in cmd
+    assert "--print-timeout" in cmd and "120s" in cmd
+    assert "--disable-slash-commands" in cmd
+    assert "--settings" in cmd and settings_str in cmd
+    assert "--project" in cmd and "proj-alpha" in cmd
+    assert "--remote-agent" in cmd
+    assert "--dangerously-skip-permissions" in cmd
+
+    # Mutual exclusivity check: conversation_id + continue_latest
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        db.enqueue_task(
+            prompt="bad",
+            cwd=str(repo),
+            conversation_id="conv-1",
+            continue_latest=True,
+            bus_dir=bus_dir,
+        )
 
     worker = AgyBusWorker(
         WorkerConfig(
@@ -423,6 +483,7 @@ def test_extended_agy_flags_and_wait_seconds(tmp_path: Path, mock_agy: Path, mon
             max_workers=1,
             task_timeout=10,
             notify=False,
+            allow_skip_permissions=True,
         )
     )
     thread = threading.Thread(target=worker.run_forever, daemon=True)
@@ -433,6 +494,16 @@ def test_extended_agy_flags_and_wait_seconds(tmp_path: Path, mock_agy: Path, mon
         assert st["model"] == "gemini-2.5-pro"
         assert st["effort"] == "high"
         assert st["agent"] == "coder"
+        assert st["continue_latest"] is True
+        assert st["project"] == "proj-alpha"
+        assert st["remote_agent"] is True
+
+        caps = mcp_server.get_agy_capabilities()
+        assert caps["worker_alive"] is True
+        assert caps["agy_version"] == "agy 1.5.21-mock"
+        assert "gemini-2.5-pro" in (caps["models_raw"] or "")
+        assert "coder" in (caps["agents_raw"] or "")
+        assert caps["allow_skip_permissions"] is True
     finally:
         worker.stop()
         thread.join(timeout=5)

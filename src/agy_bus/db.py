@@ -1,4 +1,4 @@
-"""SQLite WAL state layer and atomic task claiming for agy-bus."""
+"""SQLite WAL state layer, atomic task claiming, and capabilities cache for agy-bus."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def utc_now_iso() -> str:
 
 
 def canonicalize_cwd(cwd: str) -> str:
-    """Normalize a working directory path so equivalent paths match reliably."""
+    """Normalize a working directory path so equivalent paths match reliably across OSes."""
     expanded = os.path.expanduser(cwd.strip())
     return os.path.realpath(expanded)
 
@@ -55,6 +55,33 @@ def get_logs_dir(bus_dir: str | Path | None = None) -> Path:
     return get_bus_dir(bus_dir) / "logs"
 
 
+def get_capabilities_path(bus_dir: str | Path | None = None) -> Path:
+    """Return the path to the Worker-maintained capabilities & heartbeat JSON file."""
+    return get_bus_dir(bus_dir) / "capabilities.json"
+
+
+def write_capabilities(payload: dict[str, Any], bus_dir: str | Path | None = None) -> Path:
+    """Atomically write Worker capabilities and heartbeat metadata to capabilities.json."""
+    path = get_capabilities_path(bus_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+    return path
+
+
+def read_capabilities(bus_dir: str | Path | None = None) -> dict[str, Any] | None:
+    """Read cached Worker capabilities metadata, or return None if unavailable."""
+    path = get_capabilities_path(bus_dir)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
     """Open a SQLite connection configured with WAL mode and busy_timeout."""
     base = get_bus_dir(bus_dir)
@@ -82,6 +109,14 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("effort", "TEXT"),
         ("agent", "TEXT"),
         ("add_dirs", "TEXT"),
+        ("json_schema", "TEXT"),
+        ("continue_latest", "INTEGER NOT NULL DEFAULT 0"),
+        ("timeout_seconds", "INTEGER"),
+        ("disable_slash_commands", "INTEGER NOT NULL DEFAULT 0"),
+        ("settings", "TEXT"),
+        ("project", "TEXT"),
+        ("remote_agent", "INTEGER NOT NULL DEFAULT 0"),
+        ("skip_permissions", "INTEGER NOT NULL DEFAULT 0"),
     )
     for col, col_type in migrations:
         if col not in existing:
@@ -105,6 +140,14 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                 effort TEXT,
                 agent TEXT,
                 add_dirs TEXT,
+                json_schema TEXT,
+                continue_latest INTEGER NOT NULL DEFAULT 0,
+                timeout_seconds INTEGER,
+                disable_slash_commands INTEGER NOT NULL DEFAULT 0,
+                settings TEXT,
+                project TEXT,
+                remote_agent INTEGER NOT NULL DEFAULT 0,
+                skip_permissions INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'pending',
                 exit_code INTEGER,
                 summary TEXT,
@@ -129,6 +172,10 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     data["use_sandbox"] = bool(data["use_sandbox"])
+    data["continue_latest"] = bool(data.get("continue_latest", 0))
+    data["disable_slash_commands"] = bool(data.get("disable_slash_commands", 0))
+    data["remote_agent"] = bool(data.get("remote_agent", 0))
+    data["skip_permissions"] = bool(data.get("skip_permissions", 0))
     raw_dirs = data.get("add_dirs")
     if isinstance(raw_dirs, str) and raw_dirs:
         try:
@@ -138,6 +185,20 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     else:
         data["add_dirs"] = []
     return data
+
+
+def _validate_inline_json_or_path(value: str | None, field_name: str) -> str | None:
+    if not value or not value.strip():
+        return None
+    cleaned = value.strip()
+    if cleaned.startswith("{"):
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{field_name} looks like inline JSON but is invalid: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{field_name} inline JSON must be a JSON object")
+    return cleaned
 
 
 def enqueue_task(
@@ -150,6 +211,14 @@ def enqueue_task(
     effort: str | None = None,
     agent: str | None = None,
     add_dirs: Iterable[str] | None = None,
+    json_schema: str | None = None,
+    continue_latest: bool = False,
+    timeout_seconds: int | None = None,
+    disable_slash_commands: bool = False,
+    settings: str | None = None,
+    project: str | None = None,
+    remote_agent: bool = False,
+    skip_permissions: bool = False,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate inputs and enqueue a new pending task."""
@@ -160,12 +229,25 @@ def enqueue_task(
     if mode not in VALID_MODES:
         raise ValueError(f"mode must be one of {VALID_MODES}, got: {mode!r}")
 
+    clean_conv_id = conversation_id.strip() if conversation_id and conversation_id.strip() else None
+    if continue_latest and clean_conv_id:
+        raise ValueError("continue_latest and conversation_id are mutually exclusive; specify only one")
+
     clean_effort = effort.strip() if effort and effort.strip() else None
     if clean_effort is not None and clean_effort not in VALID_EFFORTS:
         raise ValueError(f"effort must be one of {VALID_EFFORTS}, got: {effort!r}")
 
+    clean_timeout: int | None = None
+    if timeout_seconds is not None and int(timeout_seconds) != 0:
+        if int(timeout_seconds) < 0:
+            raise ValueError(f"timeout_seconds must be >= 0, got: {timeout_seconds!r}")
+        clean_timeout = int(timeout_seconds)
+
     clean_model = model.strip() if model and model.strip() else None
     clean_agent = agent.strip() if agent and agent.strip() else None
+    clean_project = project.strip() if project and project.strip() else None
+    clean_schema = _validate_inline_json_or_path(json_schema, "json_schema")
+    clean_settings = _validate_inline_json_or_path(settings, "settings")
     clean_dirs = [canonicalize_cwd(d) for d in (add_dirs or ()) if d and d.strip()]
     dirs_json = json.dumps(clean_dirs, ensure_ascii=False) if clean_dirs else None
 
@@ -175,7 +257,6 @@ def enqueue_task(
     task_id = f"task_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     log_path = str(get_logs_dir(bus_dir) / f"{task_id}.log")
     now = utc_now_iso()
-    clean_conv_id = conversation_id.strip() if conversation_id and conversation_id.strip() else None
 
     conn = connect_db(bus_dir)
     try:
@@ -185,8 +266,18 @@ def enqueue_task(
             INSERT INTO tasks (
                 id, prompt, cwd, mode, use_sandbox, conversation_id,
                 model, effort, agent, add_dirs,
+                json_schema, continue_latest, timeout_seconds,
+                disable_slash_commands, settings, project,
+                remote_agent, skip_permissions,
                 status, exit_code, summary, log_path, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?);
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?,
+                'pending', NULL, NULL, ?, ?, ?
+            );
             """,
             (
                 task_id,
@@ -199,6 +290,14 @@ def enqueue_task(
                 clean_effort,
                 clean_agent,
                 dirs_json,
+                clean_schema,
+                1 if continue_latest else 0,
+                clean_timeout,
+                1 if disable_slash_commands else 0,
+                clean_settings,
+                clean_project,
+                1 if remote_agent else 0,
+                1 if skip_permissions else 0,
                 log_path,
                 now,
                 now,
@@ -223,6 +322,14 @@ def enqueue_task(
         "effort": clean_effort,
         "agent": clean_agent,
         "add_dirs": clean_dirs,
+        "json_schema": clean_schema,
+        "continue_latest": bool(continue_latest),
+        "timeout_seconds": clean_timeout,
+        "disable_slash_commands": bool(disable_slash_commands),
+        "settings": clean_settings,
+        "project": clean_project,
+        "remote_agent": bool(remote_agent),
+        "skip_permissions": bool(skip_permissions),
         "created_at": now,
     }
 

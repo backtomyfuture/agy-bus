@@ -1,0 +1,185 @@
+<div align="center">
+
+<img src="assets/banner.jpg" alt="agy-bus" width="100%" />
+
+<br /><br />
+
+# agy-bus
+
+**将 Gemini 桌面客户端与终端 `agy` CLI 解耦串联的本地异步 MCP 任务总线**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![MCP Stdio Server](https://img.shields.io/badge/MCP-Stdio%20Server-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
+[![Platforms](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-34D399?style=flat-square)](#快速开始)
+[![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
+
+[English](./README.md) | **简体中文**
+
+</div>
+
+---
+
+**`agy-bus`** 让 **Gemini 桌面客户端（Task 模式）** 专注于高层次的 **Tech Lead 与架构规划**，同时通过基于 SQLite (WAL) 的本地异步任务总线，将重度编码、跨仓库并发改造与长耗时构建任务交给**宿主机后台 `agy` Worker** 执行。
+
+- **Gemini 桌面客户端**：负责需求拆解、只读规划、多仓库并发派单与结果验收。
+- **后台并发 Worker（`agy-bus-worker`）**：作为系统原生常驻服务运行（macOS `LaunchAgent` / Linux `systemd --user` / Windows `Scheduled Task`），完整继承本机 `PATH`、Git、SSH 密钥与 `agy` 登录态。
+- **严格隔离边界**：`agy-bus-mcp` 只读写 `.agy_bus/bus.db`、`.agy_bus/capabilities.json` 与 `.agy_bus/logs/`，绝不在受限的 Local MCP 沙箱内直接拉起 `agy`。
+
+## 实时工作流演示
+
+<div align="center">
+  <img src="assets/demo.svg" width="95%" alt="agy-bus 实时工作流演示" />
+</div>
+
+## 架构设计
+
+<div align="center">
+  <img src="assets/architecture.svg" alt="agy-bus Architecture" width="100%" />
+</div>
+
+## 为什么选择 `agy-bus`？
+
+| 对比维度 | 在 Local MCP 内直接调用 `agy` | `agy-bus`（异步总线 + 宿主机 Worker） |
+| :--- | :--- | :--- |
+| **沙箱与鉴权** | 受限于 MCP 沙箱（缺少完整 `PATH`、SSH、钥匙串与 `agy` 登录态） | Worker 原生运行在宿主机，完整继承 Git、SSH 与 `agy` 凭据 |
+| **上下文膨胀** | 终端海量日志与 Diff 直接灌入对话，迅速撑爆上下文窗口 | **传引用不传全文**：仅返回 `<= 1500` 字摘要、`conversation_id` 与 `log_path` |
+| **并发与安全** | 串行效率低，或并发修改同一仓库导致 Git 冲突 | **同 `cwd` 原子互斥**（`BEGIN IMMEDIATE`）保证安全，不同仓库自动并发 |
+| **长任务稳定性** | Stdio MCP 调用在数分钟构建时容易超时或卡死客户端界面 | 毫秒级入队 + `wait_seconds`（`0..20s`）短阻塞等待 + 异常重启自动恢复 |
+| **模型与 Agent 探测** | 客户端只能盲猜 `--model` / `--agent` 参数，或在沙箱中探测失败 | Worker 周期性探测本机 `agy` 元数据，通过 `get_agy_capabilities()` 与 `agy://capabilities` 暴露 |
+
+## 快速开始
+
+> **零前置依赖**：安装脚本会自动检测并按需安装独立版 [`uv`](https://docs.astral.sh/uv/)（并在 `uv sync` 时自动配置 Python 3.11+）、构建 `.venv`、运行离线 `pytest` 自检、注册系统后台常驻服务，并自动复制 MCP 命令路径到剪贴板。
+>
+> 你只需提前在本机安装并登录 [`agy` CLI](https://antigravity.google)。
+
+### 第 1 步：一行命令安装并启动后台 Worker
+
+#### macOS & Linux
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
+```
+
+#### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.ps1 | iex
+```
+
+<details>
+<summary>安装脚本可选参数（自定义目录、跳过服务、开启 <code>--dangerously-skip-permissions</code>、卸载）</summary>
+
+**macOS / Linux (`install.sh`)**：
+- `--dir <path>` — 指定安装目录（默认：`~/.agy-bus`，或环境变量 `AGY_BUS_INSTALL_DIR`）
+- `--no-service` — 仅安装依赖并运行测试，不注册 `LaunchAgent` / `systemd --user`
+- `--allow-skip-permissions` — 在后台服务环境变量中写入 `AGY_ALLOW_SKIP_PERMISSIONS=1`
+- `--uninstall` — 停止并卸载后台常驻服务
+
+**Windows (`install.ps1`)**：
+- `-Dir <path>` — 指定安装目录（默认：`%USERPROFILE%\.agy-bus`）
+- `-NoService` — 跳过注册 `AgyBusWorker` 计划任务
+- `-AllowSkipPermissions` — 在 `scripts\run-worker.ps1` 中写入 `AGY_ALLOW_SKIP_PERMISSIONS=1`
+- `-Uninstall` — 停止并移除 `AgyBusWorker` 计划任务
+
+</details>
+
+### 第 2 步：在 Gemini 桌面客户端添加 Local MCP
+
+打开 **Gemini 桌面客户端 → Task 模式 → Connected Apps → Local MCP**，直接粘贴剪贴板中的命令路径并保存：
+
+| 配置项 | 填写内容 |
+| :--- | :--- |
+| **Name** | `agy-bus` |
+| **Description** | `Local async task bus for agy CLI` |
+| **Command (macOS / Linux)** | `~/.agy-bus/.venv/bin/agy-bus-mcp` *（安装后已自动复制到剪贴板）* |
+| **Command (Windows)** | `%USERPROFILE%\.agy-bus\.venv\Scripts\agy-bus-mcp.exe` *（安装后已自动复制到剪贴板）* |
+| **Allow full file access** | **勾选** *（若不想开启全盘权限，也可将 `~/.agy-bus` 添加至 Connected Folders）* |
+
+> **为什么直接指向 `.venv/bin/agy-bus-mcp` 而不是用 `uv run`？**
+> 跳过 `uv` 启动与缓存目录读取可实现**毫秒级 MCP 握手**，无论是否勾选全盘文件访问都可稳定运行。
+
+### 第 3 步：可选安装编排 Skill
+
+为获得最佳的多仓库并发编排、Plan-Then-Execute 流程与 Prompt 规范，可将 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md) 复制到你的 Gemini / Antigravity Skills 目录：
+
+```bash
+mkdir -p ~/.gemini/skills/agy-bus-orchestrator
+cp ~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md ~/.gemini/skills/agy-bus-orchestrator/SKILL.md
+```
+
+## MCP 工具与资源列表
+
+`agy-bus-mcp` 共暴露 **5 个工具** 与 **1 个资源**：
+
+| 类型 | 名称 | 说明 |
+| :--- | :--- | :--- |
+| Tool | `enqueue_task(...)` | 校验全部 17 个参数并写入 SQLite 队列，毫秒级返回 `task_id`、`status` 与 `log_path` |
+| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 返回 `status`、`exit_code`、`<= 1500` 字 `summary`、`conversation_id`、`log_path` 及可选 `log_tail`；支持 `wait_seconds`（`0..20` 秒）短阻塞等待至结束 |
+| Tool | `list_tasks(limit=10, status="")` | 列出最近任务（`1..200`）与截断后的 prompt 预览；支持按 `pending` / `running` / `done` / `failed` / `cancelled` 过滤 |
+| Tool | `cancel_task(task_id)` | 取消尚处于 `pending` 状态的任务 |
+| Tool | `get_agy_capabilities()` | 返回后台 Worker 心跳存活状态（`worker_alive`、`heartbeat_age_seconds`）及缓存的本机 `agy` 元数据（`agy_version`、`models_raw`、`agents_raw`、`usage_raw`） |
+| Resource | `agy://capabilities` | 只读 JSON 资源，返回与 `get_agy_capabilities()` 相同的 Worker 存活状态与 `agy` 能力缓存 |
+
+### `enqueue_task` → `agy` CLI 参数完整映射（全部 17 项）
+
+| # | MCP 参数 | 对应 `agy` 选项 | 默认值 / 可选值 | 说明 |
+| :-: | :--- | :--- | :--- | :--- |
+| 1 | `prompt` | `-p <prompt>` | **必填** | 给 `agy` 的自包含完整指令（含目标、范围、约束与验收命令） |
+| 2 | `cwd` | 子进程工作目录 | **必填** | 目标仓库绝对路径（同目录自动串行互斥，不同目录并发执行） |
+| 3 | `mode` | `--mode <mode>` | `"accept-edits"`（`accept-edits` \| `auto` \| `plan`） | 执行权限模式（只读规划/代码审计推荐使用 `plan`） |
+| 4 | `use_sandbox` | `--sandbox` | `True` | 为 `True` 时附加 `--sandbox` 终端限制 |
+| 5 | `conversation_id` | `--conversation <id>` | `""` | 传入既有会话 ID 续接上下文 |
+| 6 | `continue_latest` | `--continue` | `False` | 续接 `cwd` 下最近一次会话（与 `conversation_id` 互斥） |
+| 7 | `model` | `--model <name>` | `""` | 指定模型名称（建议先通过 `get_agy_capabilities` 查询可用列表） |
+| 8 | `effort` | `--effort <tier>` | `""`（`low` \| `medium` \| `high` \| `xhigh` \| `max`） | 指定推理强度 |
+| 9 | `agent` | `--agent <name>` | `""` | 指定 `agy` Agent 名称 |
+| 10 | `add_dirs` | `--add-dir <dir>` | `[]` | 附加到工作区的额外目录列表（自动展开为可重复 `--add-dir`） |
+| 11 | `json_schema` | `--json-schema <schema>` | `""` | 内联 JSON Schema 字符串或路径，用于要求结构化 JSON 输出 |
+| 12 | `timeout_seconds` | `--print-timeout <N>s` | `0`（默认沿用 `AGY_TASK_TIMEOUT`） | 单任务超时时间（秒），同时控制子进程超时 |
+| 13 | `disable_slash_commands` | `--disable-slash-commands` | `False` | 禁止在 print 模式下展开 `/` 斜杠命令或 Skill |
+| 14 | `settings` | `--settings <json_or_path>` | `""` | 仅本次会话生效的临时配置 JSON 对象或文件路径 |
+| 15 | `project` | `--project <id_or_name>` | `""` | 指定 Antigravity Project ID 或名称 |
+| 16 | `remote_agent` | `--remote-agent` | `False` | 在远端 Agent 上运行会话 |
+| 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | 需 Worker 显式设置 `AGY_ALLOW_SKIP_PERMISSIONS=1` 才允许使用（否则安全拒绝） |
+
+## CLI 诊断工具与环境变量
+
+`agy-bus` 提供统一命令行入口（macOS/Linux：`~/.agy-bus/.venv/bin/agy-bus`，Windows：`%USERPROFILE%\.agy-bus\.venv\Scripts\agy-bus.exe`）：
+
+```bash
+agy-bus doctor              # 一键体检：Python、bus.db、agy CLI 版本、Worker 心跳与 MCP 命令路径
+agy-bus status              # 查看 Worker ONLINE/OFFLINE 状态与近期任务队列
+agy-bus status --status failed --limit 20
+agy-bus worker              # 在前台直接启动后台 Worker（便于调试）
+agy-bus mcp                 # 直接运行 stdio MCP Server
+```
+
+### Worker 侧环境变量
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `AGY_BUS_DIR` | `<项目目录>/.agy_bus` | 存放 `bus.db`、`capabilities.json` 与 `logs/` 的目录 |
+| `AGY_BIN` | 自动探测 | `agy` 可执行文件路径（自动搜索 `PATH` 及各系统常见安装路径） |
+| `AGY_POLL_INTERVAL` | `1.5` | 队列轮询间隔（秒） |
+| `AGY_MAX_WORKERS` | `2` | 跨不同 `cwd` 的最大并发执行线程数 |
+| `AGY_TASK_TIMEOUT` | `1800` | 单任务默认超时时间（秒） |
+| `AGY_NOTIFY` | `1` | 任务完成后发送桌面通知（macOS/Linux 默认开启，`0` 关闭） |
+| `AGY_ALLOW_SKIP_PERMISSIONS` | `0` | 安全闸门：仅设为 `1` 时允许任务传入 `skip_permissions=True` |
+| `AGY_CAPABILITIES_INTERVAL` | `600` | 刷新 `agy --version`、`models`、`agents` 与 `usage` 缓存的周期（秒） |
+
+## 常见问题排查
+
+- **任务一直处于 `pending` 且提示 Worker 心跳离线**：执行 `agy-bus doctor` 检查 Worker 是否运行，并查看 `.agy_bus/logs/worker.*.log`。
+- **Gemini 客户端添加 Local MCP 时点 Next 卡住**：彻底退出客户端（`Cmd + Q` / 托盘退出）后重开以重置本地 MCP 管理器，并确认 `.venv/bin/agy-bus-mcp` 可正常启动。
+- **Worker 日志报错 `authentication required`**：请确认当前运行后台服务的同一用户在常规终端中已执行 `agy` 完成登录。
+- **Linux 无头容器 / 无 `systemd --user` 会话**：可直接后台拉起 Worker（`nohup ~/.agy-bus/.venv/bin/agy-bus-worker > ~/.agy-bus/.agy_bus/logs/worker.stdout.log 2>&1 &`）。
+- **本地运行测试套件**：
+  ```bash
+  uv run --offline pytest -v
+  ```
+
+## License
+
+[MIT](./LICENSE)

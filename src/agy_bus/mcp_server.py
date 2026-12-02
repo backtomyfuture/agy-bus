@@ -1,16 +1,21 @@
 """Stdio FastMCP server for agy-bus.
 
 Runs inside the Gemini Desktop Local MCP sandbox. Only reads/writes SQLite and
-reads log files; never spawns `agy` directly.
+reads log/capabilities files; never spawns `agy` directly.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
+import time
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 try:
     # mcp 2.x renamed FastMCP -> MCPServer
@@ -22,7 +27,19 @@ from mcp.types import ToolAnnotations
 
 from agy_bus import db
 
-# Strictly log to stderr + log file so stdout stays clean for stdio JSON-RPC frames.
+SERVER_INSTRUCTIONS = """\
+agy-bus bridges this client with the local `agy` CLI through an asynchronous SQLite task queue.
+Operating rules:
+1. Call `get_agy_capabilities` first if you need to check Worker liveness, available `model` names, or `agent` names.
+2. Enqueue self-contained prompts (goal, scope, constraints, verification command) via `enqueue_task`.
+   - Tasks in different `cwd`s run in parallel; tasks in the same `cwd` serialize automatically.
+   - For risky refactors, start with `mode="plan"`, then resume the returned `conversation_id` with `mode="accept-edits"` or `"auto"`.
+   - Use `json_schema` when you need machine-parseable structured JSON output.
+3. For short tasks, call `get_task_status(task_id, wait_seconds=15)` to avoid tight polling loops.
+4. Follow reference-over-full-text: keep `include_log_tail=False` unless `status == "failed"` or debugging is needed.
+"""
+
+
 def _configure_logging() -> None:
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
     try:
@@ -42,9 +59,10 @@ def _configure_logging() -> None:
 _configure_logging()
 logger = logging.getLogger("agy_bus.mcp_server")
 
-mcp = FastMCP("agy-bus")
+mcp = FastMCP("agy-bus", instructions=SERVER_INSTRUCTIONS)
 
 PROMPT_PREVIEW_CHARS = 120
+WORKER_HEARTBEAT_STALE_SECONDS = 90.0
 
 
 def _read_log_tail(log_path: str, tail_lines: int) -> str:
@@ -61,37 +79,51 @@ def _read_log_tail(log_path: str, tail_lines: int) -> str:
         return f"(failed to read log file: {exc})"
 
 
+def _compute_worker_liveness(caps: dict[str, Any] | None) -> tuple[bool, float | None]:
+    """Return (worker_alive, heartbeat_age_seconds) from cached capabilities."""
+    if not caps or not caps.get("heartbeat_at"):
+        return False, None
+    try:
+        hb = datetime.fromisoformat(str(caps["heartbeat_at"]))
+        if hb.tzinfo is None:
+            hb = hb.replace(tzinfo=timezone.utc)
+        age = max(0.0, (datetime.now(timezone.utc) - hb).total_seconds())
+        return age <= WORKER_HEARTBEAT_STALE_SECONDS, round(age, 1)
+    except ValueError:
+        return False, None
+
+
 @mcp.tool(
     structured_output=False,
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
 )
 def enqueue_task(
-    prompt: str,
-    cwd: str,
-    mode: str = "accept-edits",
-    use_sandbox: bool = True,
-    conversation_id: str = "",
-    model: str = "",
-    effort: str = "",
-    agent: str = "",
-    add_dirs: list[str] = [],
+    prompt: Annotated[str, Field(description="Complete task instruction for agy (include goal, constraints, and verification criteria).")],
+    cwd: Annotated[str, Field(description="Absolute path to the target working directory (same cwd serializes, different cwds run concurrently).")],
+    mode: Annotated[
+        Literal["accept-edits", "auto", "plan"],
+        Field(description="agy execution mode: 'accept-edits' (default), 'auto' (sandboxed autonomous), or 'plan' (read-only planning)."),
+    ] = "accept-edits",
+    use_sandbox: Annotated[bool, Field(description="Enable agy --sandbox terminal isolation (default True).")] = True,
+    conversation_id: Annotated[str, Field(description="Optional existing conversation ID to resume via --conversation.")] = "",
+    continue_latest: Annotated[bool, Field(description="Continue the most recent conversation in cwd via --continue (mutually exclusive with conversation_id).")] = False,
+    model: Annotated[str, Field(description="Optional model name for --model (call get_agy_capabilities to list available models).")] = "",
+    effort: Annotated[
+        Literal["", "low", "medium", "high", "xhigh", "max"],
+        Field(description="Optional reasoning effort tier for --effort (low/medium/high/xhigh/max)."),
+    ] = "",
+    agent: Annotated[str, Field(description="Optional agy agent name for --agent (call get_agy_capabilities to list available agents).")] = "",
+    add_dirs: Annotated[list[str], Field(description="Optional extra workspace directory paths passed as repeatable --add-dir flags.")] = [],
+    json_schema: Annotated[str, Field(description="Optional inline JSON Schema object or file path for --json-schema structured output.")] = "",
+    timeout_seconds: Annotated[int, Field(description="Optional per-task timeout in seconds (0 uses Worker default; maps to --print-timeout and subprocess timeout).")] = 0,
+    disable_slash_commands: Annotated[bool, Field(description="Pass --disable-slash-commands to prevent slash/skill expansion in print mode.")] = False,
+    settings: Annotated[str, Field(description="Optional ephemeral session-only settings JSON object or file path for --settings.")] = "",
+    project: Annotated[str, Field(description="Optional Antigravity project ID or name for --project.")] = "",
+    remote_agent: Annotated[bool, Field(description="Pass --remote-agent to run the conversation on remote agents.")] = False,
+    skip_permissions: Annotated[bool, Field(description="Pass --dangerously-skip-permissions (requires AGY_ALLOW_SKIP_PERMISSIONS=1 on Worker).")] = False,
 ) -> dict[str, Any]:
     """将一条编码或执行任务入队，由后台 Worker 异步调用本地 agy CLI 执行。
     Enqueue a task into the local agy-bus SQLite queue for asynchronous execution by the background Worker.
-
-    Args:
-        prompt: 给 agy 的完整任务指令（建议包含目标、约束与验收标准）。
-        cwd: 目标工作目录（如 Git 仓库绝对路径）；同目录任务会自动串行互斥，不同目录并发执行。
-        mode: agy 执行权限模式，可选 "accept-edits"（默认）、"auto"、"plan"。
-        use_sandbox: 是否开启 agy --sandbox 终端限制（默认 True）。
-        conversation_id: 可选，传入既有会话 ID 以通过 --conversation 续接上下文；留空表示新会话。
-        model: 可选，指定 agy 使用的模型名称（对应 --model）；留空使用默认模型。
-        effort: 可选，指定推理强度：low / medium / high / xhigh / max（对应 --effort）。
-        agent: 可选，指定 agy Agent 名称（对应 --agent）。
-        add_dirs: 可选，附加到工作区的额外目录路径列表（对应可重复的 --add-dir）。
-
-    Returns:
-        包含 task_id、status 与 log_path 的入队回执（毫秒级返回）。
     """
     result = db.enqueue_task(
         prompt=prompt,
@@ -99,10 +131,18 @@ def enqueue_task(
         mode=mode,
         use_sandbox=use_sandbox,
         conversation_id=conversation_id or None,
+        continue_latest=continue_latest,
         model=model or None,
         effort=effort or None,
         agent=agent or None,
         add_dirs=add_dirs or None,
+        json_schema=json_schema or None,
+        timeout_seconds=timeout_seconds or None,
+        disable_slash_commands=disable_slash_commands,
+        settings=settings or None,
+        project=project or None,
+        remote_agent=remote_agent,
+        skip_permissions=skip_permissions,
     )
     logger.info("Enqueued task %s (cwd=%s, mode=%s, model=%s)", result["task_id"], result["cwd"], mode, model or "default")
     return {
@@ -113,10 +153,17 @@ def enqueue_task(
         "mode": result["mode"],
         "use_sandbox": result["use_sandbox"],
         "conversation_id": result["conversation_id"],
+        "continue_latest": result["continue_latest"],
         "model": result["model"],
         "effort": result["effort"],
         "agent": result["agent"],
         "add_dirs": result["add_dirs"],
+        "json_schema": result["json_schema"],
+        "timeout_seconds": result["timeout_seconds"],
+        "disable_slash_commands": result["disable_slash_commands"],
+        "project": result["project"],
+        "remote_agent": result["remote_agent"],
+        "skip_permissions": result["skip_permissions"],
     }
 
 
@@ -125,25 +172,14 @@ def enqueue_task(
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
 def get_task_status(
-    task_id: str,
-    include_log_tail: bool = False,
-    tail_lines: int = 40,
-    wait_seconds: int = 0,
+    task_id: Annotated[str, Field(description="Task ID returned by enqueue_task.")],
+    include_log_tail: Annotated[bool, Field(description="Include the last tail_lines of the task log file (keep False unless debugging).")] = False,
+    tail_lines: Annotated[int, Field(description="Number of log lines to return when include_log_tail=True (max 500).")] = 40,
+    wait_seconds: Annotated[int, Field(description="Block up to N seconds (0..20) waiting for the task to reach a terminal state.")] = 0,
 ) -> dict[str, Any]:
     """查询指定任务的执行状态、退出码、精简摘要（<=1500字）、会话 ID 与日志路径。
     Query status, exit code, concise summary, conversation ID, and log file path for a task.
-
-    默认遵循“传引用不传全文”原则；仅在需要排障时将 include_log_tail 设为 True。
-    对于短任务，可设置 wait_seconds（1~20）让服务端短暂等待至结束再返回，减少轮询次数。
-
-    Args:
-        task_id: enqueue_task 返回的任务 ID。
-        include_log_tail: 是否附带完整日志文件的末尾若干行（默认 False）。
-        tail_lines: 当 include_log_tail=True 时返回的末尾行数（默认 40，上限 500）。
-        wait_seconds: 可选，最多阻塞等待的秒数（0 表示立即返回，上限 20 秒）。
     """
-    import time
-
     safe_wait = max(0, min(int(wait_seconds), 20))
     deadline = time.monotonic() + safe_wait
     task = db.get_task(task_id)
@@ -173,9 +209,24 @@ def get_task_status(
         "effort": task.get("effort"),
         "agent": task.get("agent"),
         "add_dirs": task.get("add_dirs", []),
+        "json_schema": task.get("json_schema"),
+        "continue_latest": task.get("continue_latest", False),
+        "timeout_seconds": task.get("timeout_seconds"),
+        "project": task.get("project"),
+        "remote_agent": task.get("remote_agent", False),
         "created_at": task["created_at"],
         "updated_at": task["updated_at"],
     }
+
+    if task["status"] == "pending":
+        worker_alive, _ = _compute_worker_liveness(db.read_capabilities())
+        if not worker_alive:
+            response["hint"] = "Task is pending and background Worker heartbeat appears stale/offline. Run `agy-bus doctor` or start `agy-bus-worker`."
+        else:
+            response["hint"] = "Task is queued (waiting for worker slot or same-cwd mutex). Call get_task_status with wait_seconds=20."
+    elif task["status"] == "running":
+        response["hint"] = "Task is still running. Call get_task_status with wait_seconds=20 or check back shortly."
+
     if include_log_tail:
         response["log_tail"] = _read_log_tail(task["log_path"], tail_lines)
     return response
@@ -186,15 +237,14 @@ def get_task_status(
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
 def list_tasks(
-    limit: int = 10,
-    status: str = "",
+    limit: Annotated[int, Field(description="Maximum number of tasks to return (1..200).")] = 10,
+    status: Annotated[
+        Literal["", "pending", "running", "done", "failed", "cancelled"],
+        Field(description="Optional status filter; leave empty to list all statuses."),
+    ] = "",
 ) -> list[dict[str, Any]]:
     """列出最近的任务概览（含截取后的 prompt 预览）。
     List recent tasks with truncated prompt previews.
-
-    Args:
-        limit: 返回的最大任务数（默认 10，上限 200）。
-        status: 可选状态过滤：pending / running / done / failed / cancelled；留空表示不过滤。
     """
     tasks = db.list_tasks(limit=limit, status=status or None)
     overview: list[dict[str, Any]] = []
@@ -226,16 +276,46 @@ def list_tasks(
     structured_output=False,
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
-def cancel_task(task_id: str) -> dict[str, Any]:
+def cancel_task(
+    task_id: Annotated[str, Field(description="Task ID to cancel (only 'pending' tasks can be cancelled).")],
+) -> dict[str, Any]:
     """取消尚处于 pending 状态的任务（已在运行或已结束的任务无法取消）。
     Cancel a task that is still in 'pending' status.
-
-    Args:
-        task_id: 要取消的任务 ID。
     """
     result = db.cancel_task(task_id)
     logger.info("Cancel request for %s -> %s", task_id, result["status"])
     return result
+
+
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+)
+def get_agy_capabilities() -> dict[str, Any]:
+    """查询后台 Worker 心跳状态以及本机 agy CLI 的版本、可用模型、可用 Agent 与配额缓存。
+    Inspect background Worker liveness and cached local agy CLI capabilities (version, models, agents, usage).
+    """
+    caps = db.read_capabilities()
+    worker_alive, age_sec = _compute_worker_liveness(caps)
+    if caps is None:
+        return {
+            "worker_alive": False,
+            "heartbeat_age_seconds": None,
+            "message": "No capabilities cache found yet. Start `agy-bus-worker` (or run `agy-bus doctor`) to populate local agy metadata.",
+            "bus_dir": str(db.get_bus_dir()),
+        }
+    return {
+        "worker_alive": worker_alive,
+        "heartbeat_age_seconds": age_sec,
+        "bus_dir": str(db.get_bus_dir()),
+        **caps,
+    }
+
+
+@mcp.resource("agy://capabilities")
+def capabilities_resource() -> str:
+    """MCP resource exposing Worker liveness and cached local agy CLI capabilities."""
+    return json.dumps(get_agy_capabilities(), ensure_ascii=False, indent=2)
 
 
 def main() -> None:

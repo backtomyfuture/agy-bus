@@ -1,12 +1,19 @@
 [project]
 name = "agy-bus"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local task bus (MCP Server + background Worker) bridging Gemini Desktop and agy CLI"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
+keywords = ["mcp", "gemini", "antigravity", "agy", "cli", "agent", "task-queue"]
 dependencies = [
     "mcp>=1.6.0,<2.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/backtomyfuture/agy-bus"
+Repository = "https://github.com/backtomyfuture/agy-bus"
+Issues = "https://github.com/backtomyfuture/agy-bus/issues"
 
 [dependency-groups]
 dev = [
@@ -14,6 +21,7 @@ dev = [
 ]
 
 [project.scripts]
+agy-bus = "agy_bus.cli:main"
 agy-bus-mcp = "agy_bus.mcp_server:main"
 agy-bus-worker = "agy_bus.worker:main"
 

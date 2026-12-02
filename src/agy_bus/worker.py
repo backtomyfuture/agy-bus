@@ -2,15 +2,10 @@
 
 Polls the SQLite queue, spawns `agy` CLI subprocesses concurrently across
 different working directories (while serializing tasks targeting the same cwd),
-persists full logs, and writes concise summaries back to SQLite.
+persists full logs, writes concise summaries back to SQLite, and maintains a
+cached `capabilities.json` (agy version, models, agents, usage, heartbeat).
 
-Verified against local CLI:
-  - agy version: 1.5.21 (/opt/homebrew/bin/agy)
-  - Non-interactive prompt: -p <prompt> (short alias for --print)
-  - Output format: --output-format json (supports text | json | stream-json)
-  - Execution mode: --mode <accept-edits|auto|plan>
-  - Sandbox flag: --sandbox
-  - Session resume: --conversation <id> (short -r, alias --resume)
+Cross-platform: supports macOS, Linux, and Windows.
 """
 
 from __future__ import annotations
@@ -18,11 +13,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import platform
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,12 +36,27 @@ logger = logging.getLogger("agy_bus.worker")
 
 
 def _default_agy_bin() -> str:
-    found = shutil.which("agy")
-    if found:
-        return found
-    for candidate in ("/opt/homebrew/bin/agy", "/usr/local/bin/agy"):
-        if Path(candidate).exists():
-            return candidate
+    for name in ("agy", "agy.exe", "agy.cmd"):
+        found = shutil.which(name)
+        if found:
+            return found
+    home = Path.home()
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+        candidates = (
+            home / ".local" / "bin" / "agy.exe",
+            local_app / "Programs" / "antigravity" / "agy.exe",
+            local_app / "agy" / "agy.exe",
+        )
+    else:
+        candidates = (
+            Path("/opt/homebrew/bin/agy"),
+            Path("/usr/local/bin/agy"),
+            home / ".local" / "bin" / "agy",
+        )
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
     return "agy"
 
 
@@ -52,6 +64,8 @@ DEFAULT_AGY_BIN = _default_agy_bin()
 DEFAULT_POLL_INTERVAL = 1.5
 DEFAULT_MAX_WORKERS = 2
 DEFAULT_TASK_TIMEOUT = 1800
+DEFAULT_CAPABILITIES_INTERVAL = 600.0
+DEFAULT_HEARTBEAT_INTERVAL = 20.0
 MAX_SUMMARY_CHARS = 1500
 
 
@@ -70,6 +84,9 @@ class WorkerConfig:
     max_workers: int = DEFAULT_MAX_WORKERS
     task_timeout: int = DEFAULT_TASK_TIMEOUT
     notify: bool = True
+    allow_skip_permissions: bool = False
+    capabilities_interval: float = DEFAULT_CAPABILITIES_INTERVAL
+    heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL
 
     @classmethod
     def from_env(cls) -> "WorkerConfig":
@@ -80,6 +97,11 @@ class WorkerConfig:
             max_workers=max(1, int(os.environ.get("AGY_MAX_WORKERS", str(DEFAULT_MAX_WORKERS)))),
             task_timeout=max(1, int(os.environ.get("AGY_TASK_TIMEOUT", str(DEFAULT_TASK_TIMEOUT)))),
             notify=_env_bool("AGY_NOTIFY", default=True),
+            allow_skip_permissions=_env_bool("AGY_ALLOW_SKIP_PERMISSIONS", default=False),
+            capabilities_interval=max(
+                30.0,
+                float(os.environ.get("AGY_CAPABILITIES_INTERVAL", str(DEFAULT_CAPABILITIES_INTERVAL))),
+            ),
         )
 
 
@@ -185,8 +207,18 @@ def parse_agy_output(stdout: str, stderr: str) -> tuple[str | None, str]:
     return conv_id, truncate_summary(summary_text, MAX_SUMMARY_CHARS)
 
 
-def build_agy_command(task: dict[str, Any], agy_bin: str) -> list[str]:
-    """Build the agy CLI command line based on verified agy 1.5.21 flags."""
+def build_agy_command(
+    task: dict[str, Any],
+    agy_bin: str,
+    allow_skip_permissions: bool = False,
+) -> list[str]:
+    """Build the agy CLI command line for non-interactive execution."""
+    if task.get("skip_permissions") and not allow_skip_permissions:
+        raise PermissionError(
+            "Task requested skip_permissions (--dangerously-skip-permissions), "
+            "which is disabled by default. Set AGY_ALLOW_SKIP_PERMISSIONS=1 on the Worker to allow it."
+        )
+
     cmd = [
         agy_bin,
         "-p",
@@ -201,6 +233,8 @@ def build_agy_command(task: dict[str, Any], agy_bin: str) -> list[str]:
     conv_id = task.get("conversation_id")
     if conv_id:
         cmd.extend(["--conversation", str(conv_id)])
+    elif task.get("continue_latest"):
+        cmd.append("--continue")
     model = task.get("model")
     if model:
         cmd.extend(["--model", str(model)])
@@ -213,26 +247,100 @@ def build_agy_command(task: dict[str, Any], agy_bin: str) -> list[str]:
     for extra_dir in task.get("add_dirs") or ():
         if extra_dir:
             cmd.extend(["--add-dir", str(extra_dir)])
+    json_schema = task.get("json_schema")
+    if json_schema:
+        cmd.extend(["--json-schema", str(json_schema)])
+    timeout_seconds = task.get("timeout_seconds")
+    if timeout_seconds and int(timeout_seconds) > 0:
+        cmd.extend(["--print-timeout", f"{int(timeout_seconds)}s"])
+    if task.get("disable_slash_commands"):
+        cmd.append("--disable-slash-commands")
+    settings = task.get("settings")
+    if settings:
+        cmd.extend(["--settings", str(settings)])
+    project = task.get("project")
+    if project:
+        cmd.extend(["--project", str(project)])
+    if task.get("remote_agent"):
+        cmd.append("--remote-agent")
+    if task.get("skip_permissions") and allow_skip_permissions:
+        cmd.append("--dangerously-skip-permissions")
     return cmd
 
 
-def send_macos_notification(title: str, message: str) -> None:
-    """Send a macOS native notification via osascript; never raises."""
-    if sys.platform != "darwin":
-        return
+def _probe_agy_subcommand(agy_bin: str, args: list[str], timeout: float = 8.0) -> str | None:
+    """Run a read-only agy subcommand and return trimmed output, or None on failure."""
     try:
-        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-        safe_msg = message.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:180]
-        script = f'display notification "{safe_msg}" with title "{safe_title}"'
-        subprocess.run(
-            ["/usr/bin/osascript", "-e", script],
+        proc = subprocess.run(
+            [agy_bin, *args],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=timeout,
             check=False,
         )
+        out = (proc.stdout or "").strip()
+        if proc.returncode == 0 and out:
+            return out
+        return None
+    except Exception:
+        return None
+
+
+def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str, Any]:
+    """Probe local agy CLI metadata so MCP clients can inspect models/agents without breaking sandbox."""
+    now = db.utc_now_iso()
+    version_out = _probe_agy_subcommand(config.agy_bin, ["--version"])
+    models_out = _probe_agy_subcommand(config.agy_bin, ["models"])
+    agents_out = _probe_agy_subcommand(config.agy_bin, ["agents"])
+    usage_out = _probe_agy_subcommand(config.agy_bin, ["usage"])
+
+    return {
+        "worker_pid": os.getpid(),
+        "worker_started_at": started_at,
+        "heartbeat_at": now,
+        "capabilities_refreshed_at": now,
+        "platform": platform.system(),
+        "agy_bin": config.agy_bin,
+        "agy_version": version_out,
+        "max_workers": config.max_workers,
+        "default_task_timeout": config.task_timeout,
+        "allow_skip_permissions": config.allow_skip_permissions,
+        "models_raw": truncate_summary(models_out, 2000) if models_out else None,
+        "agents_raw": truncate_summary(agents_out, 2000) if agents_out else None,
+        "usage_raw": truncate_summary(usage_out, 1000) if usage_out else None,
+    }
+
+
+def send_notification(title: str, message: str) -> None:
+    """Send a cross-platform desktop notification; never raises."""
+    try:
+        if sys.platform == "darwin":
+            safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+            safe_msg = message.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:180]
+            script = f'display notification "{safe_msg}" with title "{safe_title}"'
+            subprocess.run(
+                ["/usr/bin/osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        elif sys.platform.startswith("linux"):
+            notify_bin = shutil.which("notify-send")
+            if notify_bin:
+                subprocess.run(
+                    [notify_bin, title, message[:180]],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
     except Exception as exc:
-        logger.debug("macOS notification skipped/failed: %s", exc)
+        logger.debug("Desktop notification skipped/failed: %s", exc)
+
+
+# Backward-compatible alias
+send_macos_notification = send_notification
 
 
 class AgyBusWorker:
@@ -244,10 +352,33 @@ class AgyBusWorker:
         self._busy_cwds: set[str] = set()
         self._active_futures: set[Future[None]] = set()
         self._shutdown = threading.Event()
+        self._started_at = db.utc_now_iso()
+        self._cached_capabilities: dict[str, Any] = {}
+        self._last_capabilities_ts = 0.0
+        self._last_heartbeat_ts = 0.0
 
     def stop(self) -> None:
         """Signal the polling loop to stop claiming new tasks."""
         self._shutdown.set()
+
+    def _refresh_capabilities_if_needed(self, force: bool = False) -> None:
+        now_mono = time.monotonic()
+        if force or (now_mono - self._last_capabilities_ts >= self.config.capabilities_interval):
+            try:
+                self._cached_capabilities = collect_agy_capabilities(self.config, self._started_at)
+                db.write_capabilities(self._cached_capabilities, bus_dir=self.config.bus_dir)
+                self._last_capabilities_ts = now_mono
+                self._last_heartbeat_ts = now_mono
+            except Exception as exc:
+                logger.debug("Failed to refresh capabilities: %s", exc)
+        elif now_mono - self._last_heartbeat_ts >= self.config.heartbeat_interval:
+            try:
+                if self._cached_capabilities:
+                    self._cached_capabilities["heartbeat_at"] = db.utc_now_iso()
+                    db.write_capabilities(self._cached_capabilities, bus_dir=self.config.bus_dir)
+                    self._last_heartbeat_ts = now_mono
+            except Exception as exc:
+                logger.debug("Failed to update worker heartbeat: %s", exc)
 
     def _write_log(
         self,
@@ -290,9 +421,9 @@ class AgyBusWorker:
         cwd = task["cwd"]
         canonical_cwd = db.canonicalize_cwd(cwd)
         log_path = task["log_path"]
-        cmd = build_agy_command(task, self.config.agy_bin)
+        effective_timeout = int(task["timeout_seconds"]) if task.get("timeout_seconds") else self.config.task_timeout
 
-        logger.info("Starting task %s in %s", task_id, cwd)
+        logger.info("Starting task %s in %s (timeout=%ds)", task_id, cwd, effective_timeout)
 
         status = "failed"
         exit_code: int | None = None
@@ -301,8 +432,14 @@ class AgyBusWorker:
         stdout = ""
         stderr = ""
         note: str | None = None
+        cmd: list[str] = []
 
         try:
+            cmd = build_agy_command(
+                task,
+                self.config.agy_bin,
+                allow_skip_permissions=self.config.allow_skip_permissions,
+            )
             if not Path(cwd).is_dir():
                 note = f"Working directory does not exist: {cwd}"
                 summary = truncate_summary(note)
@@ -313,7 +450,7 @@ class AgyBusWorker:
                     cwd=cwd,
                     capture_output=True,
                     text=True,
-                    timeout=self.config.task_timeout,
+                    timeout=effective_timeout,
                     check=False,
                 )
                 stdout = proc.stdout or ""
@@ -327,11 +464,15 @@ class AgyBusWorker:
                     status = "failed"
                     prefix = f"agy exited with code {exit_code}."
                     summary = truncate_summary(f"{prefix}\n{parsed_summary}" if parsed_summary else prefix)
+        except PermissionError as exc:
+            exit_code = -3
+            note = str(exc)
+            summary = truncate_summary(note)
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
             stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
             exit_code = 124
-            note = f"Task timed out after {self.config.task_timeout}s."
+            note = f"Task timed out after {effective_timeout}s."
             _, partial = parse_agy_output(stdout, stderr)
             summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
         except Exception as exc:
@@ -359,7 +500,7 @@ class AgyBusWorker:
             logger.info("Finished task %s -> status=%s exit_code=%s", task_id, status, exit_code)
 
             if self.config.notify:
-                send_macos_notification(
+                send_notification(
                     title=f"agy-bus: {status}",
                     message=f"{task_id} ({Path(cwd).name}) exit={exit_code}",
                 )
@@ -398,24 +539,28 @@ class AgyBusWorker:
         return dispatched
 
     def run_forever(self) -> None:
-        """Recover stale tasks and poll until stop() or SIGINT/SIGTERM."""
+        """Recover stale tasks, publish capabilities, and poll until stop() or SIGINT/SIGTERM."""
         db.init_db(self.config.bus_dir)
         recovered = db.recover_stale_tasks(bus_dir=self.config.bus_dir)
         if recovered:
             logger.warning("Recovered %d stale 'running' task(s) as 'failed'.", recovered)
 
+        self._refresh_capabilities_if_needed(force=True)
+
         logger.info(
-            "Worker started (bus_dir=%s, agy_bin=%s, max_workers=%d, poll=%.2fs, timeout=%ds, notify=%s)",
+            "Worker started (bus_dir=%s, agy_bin=%s, max_workers=%d, poll=%.2fs, timeout=%ds, notify=%s, allow_skip_permissions=%s)",
             self.config.bus_dir,
             self.config.agy_bin,
             self.config.max_workers,
             self.config.poll_interval,
             self.config.task_timeout,
             self.config.notify,
+            self.config.allow_skip_permissions,
         )
 
         with ThreadPoolExecutor(max_workers=self.config.max_workers, thread_name_prefix="agy-worker") as executor:
             while not self._shutdown.is_set():
+                self._refresh_capabilities_if_needed(force=False)
                 try:
                     dispatched = self._poll_and_dispatch(executor)
                 except Exception as exc:
@@ -425,7 +570,6 @@ class AgyBusWorker:
                 if dispatched == 0:
                     self._shutdown.wait(timeout=self.config.poll_interval)
                 else:
-                    # Short pause before checking for more work if capacity remains
                     self._shutdown.wait(timeout=0.05)
 
             logger.info("Shutdown requested; waiting for in-flight tasks to finish...")
@@ -437,12 +581,16 @@ def main() -> None:
     worker = AgyBusWorker()
 
     def _handle_signal(signum: int, _frame: Any) -> None:
-        sig_name = signal.Signals(signum).name
+        try:
+            sig_name = signal.Signals(signum).name
+        except ValueError:
+            sig_name = str(signum)
         logger.info("Received %s; stopping new task claims...", sig_name)
         worker.stop()
 
     signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_signal)
     worker.run_forever()
 
 
