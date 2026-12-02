@@ -1,0 +1,20 @@
+# Local runtime state & logs (never commit personal DB/logs)
+.agy_bus/
+
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Generated machine-specific LaunchAgent plist
+scripts/com.local.agy-bus.worker.plist
+
+# macOS
+.DS_Store

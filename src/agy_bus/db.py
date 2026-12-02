@@ -1,0 +1,403 @@
+"""SQLite WAL state layer and atomic task claiming for agy-bus."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled")
+VALID_MODES = ("accept-edits", "auto", "plan")
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format with millisecond precision."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def canonicalize_cwd(cwd: str) -> str:
+    """Normalize a working directory path so equivalent paths match reliably."""
+    expanded = os.path.expanduser(cwd.strip())
+    return os.path.realpath(expanded)
+
+
+DEFAULT_BUS_DIR = Path(__file__).resolve().parents[2] / ".agy_bus"
+
+
+def get_bus_dir(bus_dir: str | Path | None = None) -> Path:
+    """Resolve the agy-bus data directory from argument or AGY_BUS_DIR env var.
+
+    Defaults to `<project_root>/.agy_bus` so that sandboxed Local MCP servers
+    (which can only access connected folders) and the background Worker share
+    the same SQLite database without requiring Full File Access.
+    """
+    if bus_dir is not None:
+        return Path(os.path.expanduser(str(bus_dir))).resolve()
+    env_dir = os.environ.get("AGY_BUS_DIR")
+    if env_dir and env_dir.strip():
+        return Path(os.path.expanduser(env_dir.strip())).resolve()
+    return DEFAULT_BUS_DIR
+
+
+def get_db_path(bus_dir: str | Path | None = None) -> Path:
+    """Return the path to bus.db."""
+    return get_bus_dir(bus_dir) / "bus.db"
+
+
+def get_logs_dir(bus_dir: str | Path | None = None) -> Path:
+    """Return the path to the logs directory."""
+    return get_bus_dir(bus_dir) / "logs"
+
+
+def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
+    """Open a SQLite connection configured with WAL mode and busy_timeout."""
+    base = get_bus_dir(bus_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "logs").mkdir(parents=True, exist_ok=True)
+
+    conn = sqlite3.connect(
+        str(base / "bus.db"),
+        timeout=10.0,
+        isolation_level=None,  # Explicit transaction management (BEGIN IMMEDIATE)
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+
+def init_db(bus_dir: str | Path | None = None) -> Path:
+    """Ensure bus directories and the tasks table exist."""
+    conn = connect_db(bus_dir)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                prompt TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'accept-edits',
+                use_sandbox INTEGER NOT NULL DEFAULT 1,
+                conversation_id TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                exit_code INTEGER,
+                summary TEXT,
+                log_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_tasks_status_created
+            ON tasks (status, created_at);
+            """
+        )
+    finally:
+        conn.close()
+    return get_db_path(bus_dir)
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    data["use_sandbox"] = bool(data["use_sandbox"])
+    return data
+
+
+def enqueue_task(
+    prompt: str,
+    cwd: str,
+    mode: str = "accept-edits",
+    use_sandbox: bool = True,
+    conversation_id: str | None = None,
+    bus_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Validate inputs and enqueue a new pending task."""
+    if not prompt or not prompt.strip():
+        raise ValueError("prompt must be a non-empty string")
+    if not cwd or not cwd.strip():
+        raise ValueError("cwd must be a non-empty directory path")
+    if mode not in VALID_MODES:
+        raise ValueError(f"mode must be one of {VALID_MODES}, got: {mode!r}")
+
+    normalized_cwd = canonicalize_cwd(cwd)
+    init_db(bus_dir)
+
+    task_id = f"task_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+    log_path = str(get_logs_dir(bus_dir) / f"{task_id}.log")
+    now = utc_now_iso()
+    clean_conv_id = conversation_id.strip() if conversation_id and conversation_id.strip() else None
+
+    conn = connect_db(bus_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                id, prompt, cwd, mode, use_sandbox, conversation_id,
+                status, exit_code, summary, log_path, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?);
+            """,
+            (
+                task_id,
+                prompt,
+                normalized_cwd,
+                mode,
+                1 if use_sandbox else 0,
+                clean_conv_id,
+                log_path,
+                now,
+                now,
+            ),
+        )
+        conn.execute("COMMIT;")
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+    return {
+        "task_id": task_id,
+        "status": "pending",
+        "log_path": log_path,
+        "cwd": normalized_cwd,
+        "mode": mode,
+        "use_sandbox": bool(use_sandbox),
+        "conversation_id": clean_conv_id,
+        "created_at": now,
+    }
+
+
+def claim_next_task(
+    busy_cwds: Iterable[str] = (),
+    bus_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim the oldest pending task whose cwd is not currently busy."""
+    init_db(bus_dir)
+    busy_set = {canonicalize_cwd(c) for c in busy_cwds if c}
+
+    conn = connect_db(bus_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+
+        # Also guard against any running task already recorded in SQLite
+        running_rows = conn.execute(
+            "SELECT DISTINCT cwd FROM tasks WHERE status = 'running';"
+        ).fetchall()
+        for r in running_rows:
+            busy_set.add(canonicalize_cwd(r["cwd"]))
+
+        pending_rows = conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE status = 'pending'
+            ORDER BY created_at ASC, rowid ASC;
+            """
+        ).fetchall()
+
+        selected: sqlite3.Row | None = None
+        for row in pending_rows:
+            if canonicalize_cwd(row["cwd"]) not in busy_set:
+                selected = row
+                break
+
+        if selected is None:
+            conn.execute("COMMIT;")
+            return None
+
+        now = utc_now_iso()
+        cur = conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'running', updated_at = ?
+            WHERE id = ? AND status = 'pending';
+            """,
+            (now, selected["id"]),
+        )
+        if cur.rowcount != 1:
+            conn.execute("ROLLBACK;")
+            return None
+
+        claimed = conn.execute(
+            "SELECT * FROM tasks WHERE id = ?;",
+            (selected["id"],),
+        ).fetchone()
+        conn.execute("COMMIT;")
+        return _row_to_dict(claimed) if claimed is not None else None
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
+def complete_task(
+    task_id: str,
+    status: str,
+    exit_code: int | None,
+    summary: str,
+    conversation_id: str | None = None,
+    bus_dir: str | Path | None = None,
+) -> None:
+    """Mark a running task as done or failed and persist summary/conversation_id."""
+    if status not in ("done", "failed"):
+        raise ValueError(f"Terminal status must be 'done' or 'failed', got: {status!r}")
+
+    now = utc_now_iso()
+    conn = connect_db(bus_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(
+            """
+            UPDATE tasks
+            SET status = ?,
+                exit_code = ?,
+                summary = ?,
+                conversation_id = COALESCE(?, conversation_id),
+                updated_at = ?
+            WHERE id = ?;
+            """,
+            (status, exit_code, summary, conversation_id, now, task_id),
+        )
+        conn.execute("COMMIT;")
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
+def get_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, Any] | None:
+    """Fetch a single task record by ID."""
+    init_db(bus_dir)
+    conn = connect_db(bus_dir)
+    try:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+        return _row_to_dict(row) if row is not None else None
+    finally:
+        conn.close()
+
+
+def list_tasks(
+    limit: int = 10,
+    status: str | None = None,
+    bus_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """List recent tasks ordered by creation time descending."""
+    if status is not None and status not in VALID_STATUSES:
+        raise ValueError(f"status must be one of {VALID_STATUSES}, got: {status!r}")
+    safe_limit = max(1, min(int(limit), 200))
+
+    init_db(bus_dir)
+    conn = connect_db(bus_dir)
+    try:
+        if status is not None:
+            rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE status = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?;
+                """,
+                (status, safe_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?;
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, Any]:
+    """Cancel a task if it is still in pending status."""
+    init_db(bus_dir)
+    now = utc_now_iso()
+    conn = connect_db(bus_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        row = conn.execute("SELECT id, status FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+        if row is None:
+            conn.execute("COMMIT;")
+            return {
+                "task_id": task_id,
+                "cancelled": False,
+                "status": None,
+                "message": f"Task not found: {task_id}",
+            }
+
+        if row["status"] != "pending":
+            conn.execute("COMMIT;")
+            return {
+                "task_id": task_id,
+                "cancelled": False,
+                "status": row["status"],
+                "message": f"Cannot cancel task in '{row['status']}' state (only 'pending' tasks can be cancelled).",
+            }
+
+        conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'cancelled',
+                summary = 'Cancelled by user before execution.',
+                updated_at = ?
+            WHERE id = ? AND status = 'pending';
+            """,
+            (now, task_id),
+        )
+        conn.execute("COMMIT;")
+        return {
+            "task_id": task_id,
+            "cancelled": True,
+            "status": "cancelled",
+            "message": "Task cancelled.",
+        }
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
+def recover_stale_tasks(
+    reason: str = "Worker restarted while task was running; marked as failed for safety.",
+    bus_dir: str | Path | None = None,
+) -> int:
+    """Mark any leftover 'running' tasks from a crashed worker as 'failed'."""
+    init_db(bus_dir)
+    now = utc_now_iso()
+    conn = connect_db(bus_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        cur = conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'failed',
+                summary = COALESCE(NULLIF(summary, ''), ?),
+                updated_at = ?
+            WHERE status = 'running';
+            """,
+            (reason, now),
+        )
+        count = cur.rowcount
+        conn.execute("COMMIT;")
+        return count
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()

@@ -1,0 +1,29 @@
+[project]
+name = "agy-bus"
+version = "0.1.0"
+description = "Local task bus (MCP Server + background Worker) bridging Gemini Desktop and agy CLI"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.6.0,<2.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+agy-bus-mcp = "agy_bus.mcp_server:main"
+agy-bus-worker = "agy_bus.worker:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agy_bus"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
