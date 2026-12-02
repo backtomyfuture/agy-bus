@@ -4,7 +4,7 @@
 
 - **Gemini 客户端** 负责需求拆解、架构规划、派单与结果验收；
 - **后台 `agy` Worker** 负责重度编码、多仓库并发执行与批量任务；
-- **零全盘权限**：MCP Server 只读写位于已连接文件夹内的 SQLite（WAL）与日志，无需给 Gemini 客户端勾选 `Allow full file access`。
+- **轻量隔离边界**：MCP Server 只读写 `~/.agy-bus/.agy_bus/` 下的 SQLite（WAL）与日志，绝不直接调用 `agy`；所有执行均由后台 Worker 异步接管。
 
 ## 架构设计
 
@@ -40,18 +40,17 @@ Gemini Desktop (Local MCP Sandbox)
 - [`uv`](https://docs.astral.sh/uv/)（`brew install uv`）
 - 已登录的 [`agy` CLI](https://antigravity.google)（已在 `agy 1.5.21` 实测验证）
 
-### 第 1 步：在 Gemini 已连接文件夹一键安装
+### 第 1 步：一步安装并启动后台常驻服务
 
-> **重要**：请先进入你在 Gemini 客户端中已授权的 **Connected Folder**（这样无需开启全盘文件访问权限）。安装脚本会自动拉取代码到当前目录下的 `agy-bus/`（也可通过 `--dir <路径>` 或 `AGY_BUS_INSTALL_DIR` 自定义目录）。
+在任意终端目录直接执行以下命令即可完成安装（默认安装到 `~/.agy-bus`，也可通过 `--dir <路径>` 或环境变量 `AGY_BUS_INSTALL_DIR` 自定义目录）：
 
 ```bash
-cd <你的-Gemini-已连接文件夹>
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
 ```
 
 安装脚本会自动完成以下工作：
 
-- 自动拉取或更新 `agy-bus` 源码（支持 `git` 与无 `git` 环境的 tarball 下载）；
+- 默认拉取或更新 `agy-bus` 源码到 `~/.agy-bus`（支持 `git` 与无 `git` 环境的 tarball 下载）；
 - 安装依赖并构建 `.venv` 虚拟环境；
 - 运行离线自检测试（`uv run --offline pytest -q`）；
 - 自动安装并启动 macOS `LaunchAgent` 后台常驻 Worker（支持开机自启；如需跳过可追加 `--no-service`）；
@@ -59,16 +58,18 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 
 ### 第 2 步：在 Gemini 桌面客户端添加 Local MCP
 
-打开 Gemini 客户端 **Task 模式 → Connected Apps → Local MCP**，将已自动复制的命令直接 `Cmd + V` 粘贴到 **Command**，保持 **Allow full file access** 不勾选即可立即使用：
+打开 Gemini 客户端 **Task 模式 → Connected Apps → Local MCP**，将已自动复制的命令直接 `Cmd + V` 粘贴到 **Command**，勾选 **Allow full file access** 即可立即使用：
 
 | 配置项 | 填写内容 |
 | --- | --- |
 | **Name** | `agy-bus` |
 | **Description** | `Local async task bus for agy CLI` |
-| **Command** | `Cmd + V` 粘贴（`<项目绝对路径>/.venv/bin/agy-bus-mcp`） |
-| **Allow full file access** | **保持不勾选** |
+| **Command** | `Cmd + V` 粘贴（`~/.agy-bus/.venv/bin/agy-bus-mcp`） |
+| **Allow full file access** | **勾选** |
 
-> **为什么不填 `uv run`？** 在未勾选 `Allow full file access` 的沙箱中，`uv` 会尝试访问 `~/.cache/uv` 而被拦截；直接指向 `.venv/bin/agy-bus-mcp` 可免去 `uv` 依赖且毫秒级握手。
+> 若不希望开启全盘文件访问，也可以通过 `--dir` 将项目安装到已有 Connected Folder 中，或将 `~/.agy-bus` 添加到 Gemini 客户端的 Connected Folders 后再取消勾选该项。
+
+> **为什么不填 `uv run`？** 直接指向 `.venv/bin/agy-bus-mcp` 可免去 `uv` 启动与缓存目录（`~/.cache/uv`）访问开销，实现毫秒级 MCP 握手（无论是否勾选全盘权限都可稳定工作）。
 
 > 卸载后台服务：`curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --uninstall`
 

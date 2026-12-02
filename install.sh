@@ -16,7 +16,7 @@ usage() {
   curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- [选项]
 
 选项:
-  --dir <path>                 指定安装目录（默认：$PWD/agy-bus，或环境变量 AGY_BUS_INSTALL_DIR）
+  --dir <path>                 指定安装目录（默认：$HOME/.agy-bus，或环境变量 AGY_BUS_INSTALL_DIR）
   --no-service                 仅安装依赖与测试，不安装/启动 macOS LaunchAgent 后台服务
   --service                    安装并启动 macOS LaunchAgent 后台服务（默认已开启，保留兼容）
   --uninstall, --uninstall-service
@@ -141,7 +141,7 @@ if [[ -n "$INSTALL_DIR" ]]; then
 elif [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/pyproject.toml" ]]; then
   PROJECT_DIR="$SCRIPT_DIR"
 else
-  PROJECT_DIR="$(resolve_abs_path "$PWD/agy-bus")"
+  PROJECT_DIR="$(resolve_abs_path "$HOME/.agy-bus")"
   NEED_FETCH=1
 fi
 
@@ -203,7 +203,7 @@ if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
   - Name:                   agy-bus
   - Description:            Local async task bus for agy CLI
   - Command:                ${MCP_CMD} ${COPIED_NOTE}
-  - Allow full file access: 保持不勾选
+  - Allow full file access: 勾选（如不希望开启全盘文件访问，也可将 ${PROJECT_DIR} 添加到 Connected Folders）
 
 如需卸载后台服务：${PROJECT_DIR}/install.sh --uninstall
 EOF
@@ -216,7 +216,7 @@ else
   - Name:                   agy-bus
   - Description:            Local async task bus for agy CLI
   - Command:                ${MCP_CMD} ${COPIED_NOTE}
-  - Allow full file access: 保持不勾选
+  - Allow full file access: 勾选（如不希望开启全盘文件访问，也可将 ${PROJECT_DIR} 添加到 Connected Folders）
 
 前台试跑 Worker：${WORKER_CMD}
 如需安装并启动后台服务：${PROJECT_DIR}/install.sh
