@@ -109,10 +109,10 @@ Import [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SK
 | Type | Name | Description |
 | :--- | :--- | :--- |
 | Tool | `enqueue_task(...)` | Supports `preset` (`quick` / `plan` / `code` / `deep`) plus all `agy` CLI options; enqueues into SQLite and returns `task_id` & `log_path` immediately |
-| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Async non-blocking wait (`0..20s`); returns `status`, `elapsed_seconds`, `exit_code`, `summary`, `git_diff_stat`, `conversation_id`, and live `log_tail` |
+| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Async non-blocking wait (`0..15s`); returns `status`, `elapsed_seconds`, `exit_code`, `summary`, `git_diff_stat`, `token_usage`, `denied_actions`, `conversation_id`, and live `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | Lists recent tasks (`1..200`) with elapsed duration and truncated prompt previews |
 | Tool | `cancel_task(task_id)` | Cancels `pending` tasks immediately or gracefully terminates `running` process trees |
-| Tool | `get_agy_capabilities()` | Reports Worker heartbeat liveness and structured `models`, `agents`, and `usage` quota cache |
+| Tool | `get_agy_capabilities()` | Reports Worker heartbeat liveness, structured `models` / `agents` / `usage` quota cache, and `quota_low` / `quota_warnings` when remaining quota is at or below 20% |
 | Resource | `agy://capabilities` | Read-only JSON resource mirroring `get_agy_capabilities()` |
 
 ### `enqueue_task` → `agy` CLI Parameter Mapping (All 17 Parameters)
@@ -125,17 +125,19 @@ Import [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SK
 | 4 | `use_sandbox` | `--sandbox` | `True` | Appends `--sandbox` terminal restriction when `True` |
 | 5 | `conversation_id` | `--conversation <id>` | `""` | Resume an existing conversation returned by a previous task |
 | 6 | `continue_latest` | `--continue` | `False` | Continue the most recent conversation in `cwd` (mutually exclusive with `conversation_id`) |
-| 7 | `model` | `--model <name>` | `""` | Override model name (check `get_agy_capabilities` first) |
+| 7 | `model` | `--model <name>` | `""` (defaults to a Gemini model from the Worker capabilities cache) | Override model name (check `get_agy_capabilities` first). When omitted, agy-bus selects a Gemini model so third-party Claude/GPT quota is not used by default. |
 | 8 | `effort` | `--effort <tier>` | `""` (`low` \| `medium` \| `high` \| `xhigh` \| `max`) | Reasoning effort tier |
 | 9 | `agent` | `--agent <name>` | `""` | Target `agy` Agent name |
 | 10 | `add_dirs` | `--add-dir <dir>` | `[]` | Extra workspace directory paths (expanded as repeatable `--add-dir` flags) |
 | 11 | `json_schema` | `--json-schema <schema>` | `""` | Inline JSON Schema string or file path for structured output |
 | 12 | `timeout_seconds` | `--print-timeout <N>s` | `0` (uses `AGY_TASK_TIMEOUT`) | Per-task timeout in seconds (also enforces subprocess timeout) |
-| 13 | `disable_slash_commands` | `--disable-slash-commands` | `False` | Prevents slash/skill expansion in print mode |
+| 13 | `disable_slash_commands` | `--disable-slash-commands` | `False` | Prevents slash/skill expansion in print mode. **Ignored when `mode` is `plan`**, because agy implements plan mode via slash-command expansion. Do not enable this merely because the prompt contains `/` paths. |
 | 14 | `settings` | `--settings <json_or_path>` | `""` | Ephemeral session-only settings JSON object or file path |
 | 15 | `project` | `--project <id_or_name>` | `""` | Antigravity project ID or name |
 | 16 | `remote_agent` | `--remote-agent` | `False` | Runs the conversation on remote agents |
 | 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | Requires `AGY_ALLOW_SKIP_PERMISSIONS=1` on the Worker (fails safely otherwise) |
+
+> **When not to use `agy-bus`:** directory listings, reading a README, and short Q&A should be handled in the Gemini Desktop Task chat itself — do not dispatch them to `agy` (those light tasks can burn tens of thousands of agy tokens). `preset="code"` and `preset="deep"` default to `mode="accept-edits"` (not `auto`). If `get_agy_capabilities()` reports `quota_low`, delay non-essential agy work.
 
 ## CLI Diagnostics & Environment Variables
 

@@ -214,6 +214,99 @@ def parse_agy_output(stdout: str, stderr: str) -> tuple[str | None, str]:
     return conv_id, truncate_summary(summary_text, MAX_SUMMARY_CHARS)
 
 
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "total_tokens")
+
+
+def _iter_json_lines(stdout: str) -> Any:
+    for line in stdout.splitlines():
+        line_s = line.strip()
+        if not line_s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line_s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            yield obj
+
+
+def parse_run_stats(stdout: str) -> tuple[dict[str, int] | None, list[str]]:
+    """Extract this run's agy token usage and auto-denied tool actions from stream-json output.
+
+    agy reports cumulative conversation usage on the final `result` event, so for resumed
+    conversations the per-run cost is the sum of usage on this run's finished steps.
+    """
+    step_total = dict.fromkeys(USAGE_KEYS, 0)
+    has_steps = False
+    result_usage: dict[str, int] | None = None
+    denied: list[str] = []
+    for obj in _iter_json_lines(stdout):
+        step = obj.get("step_update")
+        if isinstance(step, dict) and step.get("state") == "DONE" and isinstance(step.get("usage"), dict):
+            has_steps = True
+            for key in USAGE_KEYS:
+                step_total[key] += int(step["usage"].get(key) or 0)
+        result = obj.get("result")
+        if obj.get("event") == "result" and isinstance(result, dict):
+            if isinstance(result.get("usage"), dict):
+                result_usage = {key: int(result["usage"].get(key) or 0) for key in USAGE_KEYS}
+            for item in result.get("denied_actions") or ():
+                if isinstance(item, dict) and item.get("action"):
+                    denied.append(str(item["action"]))
+    return (step_total if has_steps else result_usage), denied
+
+
+def _short_params(params: Any, limit: int = 120) -> str:
+    if not isinstance(params, dict):
+        return ""
+    text = " ".join(f"{k}={v}" for k, v in params.items())
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def format_stream_line(line: str) -> str:
+    """Render one agy stream-json line as human-readable log text ("" to skip it)."""
+    line_s = line.strip()
+    if not line_s.startswith("{"):
+        return line
+    try:
+        obj = json.loads(line_s)
+    except json.JSONDecodeError:
+        return line
+    if not isinstance(obj, dict):
+        return line
+    event = obj.get("event")
+    if event == "init":
+        return f"[init] conversation_id={obj.get('conversation_id')}\n"
+    if event == "step_update":
+        step = obj.get("step_update") or {}
+        if step.get("text_delta"):
+            return str(step["text_delta"])
+        if step.get("step_type") == "tool" and step.get("state") in ("DONE", "ERROR"):
+            info = step.get("tool_info") or {}
+            name = step.get("tool_name") or info.get("name") or "tool"
+            params = _short_params(info.get("parameters"))
+            if step.get("state") == "ERROR":
+                err = info.get("error") or {}
+                msg = str(err.get("message") if isinstance(err, dict) else err).splitlines()[0][:200]
+                return f"✗ {name} {params} -> {msg}\n"
+            return f"→ {name} {params}\n"
+        return ""
+    if event == "result":
+        result = obj.get("result") or {}
+        usage = result.get("usage") or {}
+        parts = [f"[result] status={result.get('status')}", f"turns={result.get('num_turns')}"]
+        if usage:
+            parts.append(f"conversation_tokens={usage.get('total_tokens')}")
+        denied = [d.get("action") for d in result.get("denied_actions") or () if isinstance(d, dict)]
+        if denied:
+            parts.append(f"denied_actions={','.join(map(str, denied))}")
+        if result.get("error"):
+            parts.append(f"error={result['error']}")
+        return " ".join(parts) + "\n"
+    return line
+
+
 def parse_models_output(raw: str | None) -> list[dict[str, str]]:
     """Parse `agy models` TSV or plain-line output into structured model entries."""
     if not raw:
@@ -316,7 +409,9 @@ def build_agy_command(
     timeout_seconds = task.get("timeout_seconds")
     if timeout_seconds and int(timeout_seconds) > 0:
         cmd.extend(["--print-timeout", f"{int(timeout_seconds)}s"])
-    if task.get("disable_slash_commands"):
+    # agy implements plan mode via slash-command expansion; with this flag agy warns
+    # "--mode plan has no effect" and runs without plan mode.
+    if task.get("disable_slash_commands") and task["mode"] != "plan":
         cmd.append("--disable-slash-commands")
     settings = task.get("settings")
     if settings:
@@ -564,22 +659,30 @@ class AgyBusWorker:
         summary = ""
         conv_id: str | None = None
         git_diff_stat: str | None = None
+        token_usage: dict[str, int] | None = None
+        denied_actions: list[str] = []
         stdout_chunks: list[str] = []
         stderr_chunks: list[str] = []
         note: str | None = None
         cmd: list[str] = []
         log_fh: IO[str] | None = None
         log_lock = threading.Lock()
+        log_at_line_start = True
 
         def _append_log(line: str) -> None:
-            if log_fh is None:
+            nonlocal log_at_line_start
+            if log_fh is None or not line:
                 return
             with log_lock:
+                # Streamed text deltas leave lines open; start tool/stderr lines on a fresh line.
+                if not log_at_line_start and line.startswith(("→", "✗", "[")):
+                    line = "\n" + line
                 try:
                     log_fh.write(line)
                     log_fh.flush()
                 except OSError:
                     pass
+                log_at_line_start = line.endswith("\n")
 
         try:
             cmd = build_agy_command(
@@ -618,7 +721,7 @@ class AgyBusWorker:
                     try:
                         for line in pipe:
                             target.append(line)
-                            _append_log(f"{prefix}{line}" if prefix else line)
+                            _append_log(f"{prefix}{line}" if prefix else format_stream_line(line))
                     finally:
                         try:
                             pipe.close()
@@ -656,6 +759,7 @@ class AgyBusWorker:
 
                 stdout = "".join(stdout_chunks)
                 stderr = "".join(stderr_chunks)
+                token_usage, denied_actions = parse_run_stats(stdout)
 
                 if cancelled_by_user:
                     status = "cancelled"
@@ -675,6 +779,14 @@ class AgyBusWorker:
                     if exit_code == 0:
                         status = "done"
                         summary = parsed_summary
+                        if denied_actions:
+                            # Headless agy cannot prompt for permission, so these tools were skipped.
+                            note = (
+                                f"agy auto-denied tool permission for: {', '.join(sorted(set(denied_actions)))}. "
+                                "Those actions did NOT run; allow them via settings permissions.allow "
+                                "or a different mode."
+                            )
+                            summary = truncate_summary(f"WARNING: {note}\n{parsed_summary}")
                         if task.get("mode") != "plan":
                             git_diff_stat = collect_git_diff_stat(cwd)
                     else:
@@ -702,6 +814,10 @@ class AgyBusWorker:
                 ]
                 if note:
                     footer_lines.append(f"note: {note}")
+                if token_usage:
+                    footer_lines.append(f"token_usage: {json.dumps(token_usage, ensure_ascii=False)}")
+                if denied_actions:
+                    footer_lines.append(f"denied_actions: {', '.join(denied_actions)}")
                 if git_diff_stat:
                     footer_lines.extend(["", "--- GIT DIFF STAT ---", git_diff_stat])
                 footer_lines.append("")
@@ -718,6 +834,8 @@ class AgyBusWorker:
                 summary=summary,
                 conversation_id=conv_id,
                 git_diff_stat=git_diff_stat,
+                token_usage=token_usage,
+                denied_actions=denied_actions or None,
                 bus_dir=self.config.bus_dir,
             )
 
