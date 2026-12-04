@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import platform
 import shutil
 import subprocess
@@ -60,7 +61,7 @@ def _sync_skill() -> tuple[bool, str]:
         return False, str(exc)
 
 
-def _cmd_doctor() -> int:
+def _cmd_doctor(as_json: bool = False) -> int:
     bus_dir = db.get_bus_dir()
     db_path = db.init_db(bus_dir)
     agy_bin = worker._default_agy_bin()
@@ -74,15 +75,18 @@ def _cmd_doctor() -> int:
 
     skill_dst = _skill_dest_path()
     skill_src = _skill_source_path()
+    skill_synced = False
     if skill_dst.is_file():
         if skill_src.is_file() and skill_dst.read_text(encoding="utf-8", errors="ignore") == skill_src.read_text(encoding="utf-8", errors="ignore"):
             skill_status = f"SYNCED ({skill_dst})"
+            skill_synced = True
         else:
             skill_status = f"INSTALLED / OUTDATED ({skill_dst})"
     else:
         skill_status = "NOT INSTALLED (run `agy-bus update` or reinstall)"
 
-    bus_size = _format_bytes(_dir_size_bytes(bus_dir))
+    bus_size_bytes = _dir_size_bytes(bus_dir)
+    bus_size = _format_bytes(bus_size_bytes)
 
     agy_version = None
     agy_ok = False
@@ -93,6 +97,29 @@ def _cmd_doctor() -> int:
             agy_version = (proc.stdout or proc.stderr or "").strip()
     except Exception:
         pass
+
+    if as_json:
+        payload = {
+            "ok": bool(agy_ok and db_path.is_file()),
+            "platform": platform.system(),
+            "python_version": platform.python_version(),
+            "bus_dir": str(bus_dir),
+            "bus_size_bytes": bus_size_bytes,
+            "db_path": str(db_path),
+            "db_ok": db_path.is_file(),
+            "agy_bin": agy_bin,
+            "agy_ok": agy_ok,
+            "agy_version": agy_version,
+            "cli_in_path": cli_in_path,
+            "mcp_command": mcp_path,
+            "skill_path": str(skill_dst),
+            "skill_synced": skill_synced,
+            "worker_alive": worker_alive,
+            "worker_pid": caps.get("worker_pid") if caps else None,
+            "heartbeat_age_seconds": hb_age,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if agy_ok else 1
 
     print("agy-bus doctor")
     print("=" * 56)
@@ -263,7 +290,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     sub = parser.add_subparsers(dest="command")
 
-    sub.add_parser("doctor", help="Check environment, agy CLI, SQLite DB, PATH, Skill, and Worker health.")
+    p_doctor = sub.add_parser("doctor", help="Check environment, agy CLI, SQLite DB, PATH, Skill, and Worker health.")
+    p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON for AI Agents and scripts.")
 
     p_status = sub.add_parser("status", help="Show Worker status and recent tasks.")
     p_status.add_argument("--limit", type=int, default=10, help="Max tasks to show (default: 10).")
@@ -289,7 +317,7 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
     if args.command == "doctor":
-        sys.exit(_cmd_doctor())
+        sys.exit(_cmd_doctor(as_json=args.as_json))
     elif args.command == "status":
         sys.exit(_cmd_status(args.limit, args.status or None))
     elif args.command == "logs":

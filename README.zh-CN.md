@@ -50,6 +50,16 @@
 
 ## 快速开始
 
+### 最省心方式：直接让 Gemini Desktop App 帮你安装（推荐）
+
+将下面这句提示词发给 **Gemini Desktop App（Task 模式）**，它会自动读取 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) 并带你完成宿主机安装、自动导入 Skill、配置 Local MCP 与端到端校验：
+
+```text
+请读取 https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/AGENT_INSTALL.md 并按步骤帮我完成 agy-bus 的安装、配置与端到端校验。
+```
+
+---
+
 > **零前置依赖**：安装脚本会自动检测并按需安装独立版 [`uv`](https://docs.astral.sh/uv/)（并在 `uv sync` 时自动配置 Python 3.11+）、构建 `.venv`、运行离线 `pytest` 自检、注册系统后台常驻服务，并自动复制 MCP 命令路径到剪贴板。
 >
 > 你只需提前在本机安装并登录 [`agy` CLI](https://antigravity.google)。
