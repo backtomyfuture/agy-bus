@@ -732,3 +732,38 @@ def test_cli_doctor_json_output(
     assert payload["db_ok"] is True
     assert isinstance(payload["mcp_command"], str) and "agy-bus-mcp" in payload["mcp_command"]
     assert payload["skill_synced"] is True
+
+
+def test_init_db_idempotent_cache_and_reinit_on_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify init_db caches per process and cleanly re-initializes if bus.db is deleted."""
+    bus_dir = tmp_path / "bus_cache"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    calls = 0
+    orig_migrate = db._migrate_schema
+
+    def _counting_migrate(conn):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        return orig_migrate(conn)
+
+    monkeypatch.setattr(db, "_migrate_schema", _counting_migrate)
+
+    db_path = db.init_db(bus_dir)
+    assert calls == 1
+
+    # Repeated calls and hot-path queries should hit the in-process cache
+    db.init_db(bus_dir)
+    db.list_tasks(limit=5, bus_dir=bus_dir)
+    db.claim_next_task(bus_dir=bus_dir)
+    assert calls == 1
+
+    # If the DB file is removed externally, init_db must transparently recreate it
+    db_path.unlink()
+    db.enqueue_task(prompt="after recreate", cwd=str(repo), bus_dir=bus_dir)
+    assert calls == 2
+    assert len(db.list_tasks(limit=5, bus_dir=bus_dir)) == 1
