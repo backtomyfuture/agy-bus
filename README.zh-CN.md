@@ -29,8 +29,19 @@
 ## 实时工作流演示
 
 <div align="center">
+  <img src="assets/demo-real.gif" width="95%" alt="agy-bus Gemini 桌面客户端真实工作流录屏" />
+  <br />
+  <sub>Gemini 桌面客户端实录：通过 <code>@agy-bus</code> 并发审计 2 个本地代码仓库（已剪除等待耗时）。</sub>
+</div>
+
+<details>
+<summary>矢量动画流程概览（<code>assets/demo.svg</code>）</summary>
+
+<div align="center">
   <img src="assets/demo.svg" width="95%" alt="agy-bus 实时工作流演示" />
 </div>
+
+</details>
 
 ## 架构设计
 

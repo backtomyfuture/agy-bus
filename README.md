@@ -29,8 +29,19 @@
 ## Live Demo
 
 <div align="center">
+  <img src="assets/demo-real.gif" width="95%" alt="agy-bus Real Gemini Desktop Workflow Demo" />
+  <br />
+  <sub>Real Gemini Desktop recording: dispatching parallel code audits across 2 local repositories via <code>@agy-bus</code> (waiting periods edited out).</sub>
+</div>
+
+<details>
+<summary>Animated Vector Overview (<code>assets/demo.svg</code>)</summary>
+
+<div align="center">
   <img src="assets/demo.svg" width="95%" alt="agy-bus Live Workflow Demo" />
 </div>
+
+</details>
 
 ## Architecture
 
