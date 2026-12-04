@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Zero-prerequisite Windows installer for agy-bus.
 .DESCRIPTION
@@ -16,6 +16,7 @@
 param(
     [string]$Dir = "",
     [switch]$NoService,
+    [switch]$NoSkill,
     [switch]$Uninstall,
     [switch]$AllowSkipPermissions
 )
@@ -230,6 +231,29 @@ if (-not $NoService) {
     $ServiceInstalled = $true
 }
 
+# Sync orchestrator Skill into %USERPROFILE%\.gemini\skills\agy-bus-orchestrator by default
+$SkillSrc = Join-Path $ProjectDir "skills\agy-bus-orchestrator\SKILL.md"
+$SkillDst = Join-Path $env:USERPROFILE ".gemini\skills\agy-bus-orchestrator\SKILL.md"
+$SkillNote = "skipped"
+if ((-not $NoSkill) -and (Test-Path -LiteralPath $SkillSrc -PathType Leaf)) {
+    New-Item -ItemType Directory -Path (Split-Path -Parent $SkillDst) -Force | Out-Null
+    Copy-Item -Path $SkillSrc -Destination $SkillDst -Force
+    $SkillNote = "synced ($SkillDst)"
+}
+
+# Ensure .venv\Scripts is on the user's PATH for direct `agy-bus` invocation
+$VenvScripts = Join-Path $ProjectDir ".venv\Scripts"
+try {
+    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not $UserPath) { $UserPath = "" }
+    if ($UserPath -notlike "*$VenvScripts*") {
+        $NewPath = if ($UserPath) { "$VenvScripts;$UserPath" } else { $VenvScripts }
+        [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+    }
+} catch {
+    # Non-fatal if registry PATH cannot be modified
+}
+
 $CopiedNote = ""
 try {
     Set-Clipboard -Value $McpCmd
@@ -244,6 +268,7 @@ if ($ServiceInstalled) {
 } else {
     Write-Host "✅ agy-bus installed (background Scheduled Task skipped; dir: $ProjectDir)" -ForegroundColor Green
 }
+Write-Host "   Orchestrator Skill: $SkillNote"
 
 Write-Host @"
 
@@ -253,9 +278,11 @@ Next Step — Add Local MCP in Gemini Desktop (Task Mode -> Connected Apps -> Lo
   - Command:                $McpCmd$CopiedNote
   - Allow full file access: Checked (or add $ProjectDir to Connected Folders)
 
-Diagnostics & Management:
-  - Health check:           & "$CliCmd" doctor
-  - Queue status:           & "$CliCmd" status
-  - Foreground worker:      & "$WorkerCmd"
+Diagnostics & Management (open a new terminal to use `agy-bus` directly):
+  - Health check:           agy-bus doctor   (or & "$CliCmd" doctor)
+  - Queue status:           agy-bus status
+  - View logs:              agy-bus logs [task_id]
+  - Restart / Update:       agy-bus restart  |  agy-bus update
+  - Prune old logs:         agy-bus clean
   - Uninstall service:      powershell -ExecutionPolicy Bypass -File "$ProjectDir\install.ps1" -Uninstall
 "@

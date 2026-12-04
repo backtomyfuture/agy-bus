@@ -45,8 +45,8 @@
 | **Sandbox & Auth** | Blocked by Local MCP sandbox (`PATH`, SSH, Keychain, `agy` login missing) | Worker runs natively on host OS with full Git, SSH, and `agy` credentials |
 | **Context Bloat** | Raw CLI logs and diffs flood the chat context window | **Reference-over-full-text**: returns `<= 1500` char summary, `conversation_id`, and `log_path` |
 | **Parallelism** | Sequential or unsafe concurrent writes to the same repo | **Per-`cwd` atomic mutex** (`BEGIN IMMEDIATE`) serializes same-repo work & parallelizes across repos |
-| **Long Tasks** | Stdio MCP tool calls time out or freeze the UI on multi-minute builds | Instant async enqueue + `wait_seconds` (`0..20s`) short-wait polling + stale task recovery |
-| **Model & Agent Discovery** | Client guesses `--model` / `--agent` flags blindly or fails inside sandbox | Worker probes `agy` periodically and exposes `get_agy_capabilities()` + `agy://capabilities` |
+| **Long Tasks & Live Control** | Stdio MCP calls time out, run as black boxes, and cannot be cancelled mid-flight | Real-time streaming logs + async non-blocking `wait_seconds` + `cancel_task` for running tasks + automatic `git_diff_stat` |
+| **Model & Agent Discovery** | Client guesses `--model` / `--agent` flags blindly or fails inside sandbox | Worker probes `agy` periodically and exposes structured `models` / `agents` / `usage` via `get_agy_capabilities()` |
 
 ## Quick Start
 
@@ -74,12 +74,14 @@ irm https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.ps1 | 
 **macOS / Linux (`install.sh`)**:
 - `--dir <path>` — Install into a custom directory (default: `~/.agy-bus`, or `AGY_BUS_INSTALL_DIR`)
 - `--no-service` — Sync dependencies and run tests without registering `LaunchAgent` / `systemd --user`
+- `--no-skill` — Skip syncing `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`
 - `--allow-skip-permissions` — Set `AGY_ALLOW_SKIP_PERMISSIONS=1` in the Worker service environment
 - `--uninstall` — Stop and remove the background service
 
 **Windows (`install.ps1`)**:
 - `-Dir <path>` — Install into a custom directory (default: `%USERPROFILE%\.agy-bus`)
 - `-NoService` — Skip registering the `AgyBusWorker` Scheduled Task
+- `-NoSkill` — Skip syncing `%USERPROFILE%\.gemini\skills\agy-bus-orchestrator\SKILL.md`
 - `-AllowSkipPermissions` — Set `AGY_ALLOW_SKIP_PERMISSIONS=1` in `scripts\run-worker.ps1`
 - `-Uninstall` — Stop and unregister the `AgyBusWorker` Scheduled Task
 
@@ -100,14 +102,7 @@ Open **Gemini Desktop → Task Mode → Connected Apps → Local MCP**, paste th
 > **Why point directly to `.venv/bin/agy-bus-mcp` instead of `uv run`?**
 > Skipping `uv` startup and cache directory lookups gives you **millisecond MCP handshakes** and works reliably even without Full File Access.
 
-### Step 3: Optional Orchestrator Skill
-
-For best multi-repo orchestration, Plan-Then-Execute workflows, and prompt hygiene, copy or link [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md) into your Gemini / Antigravity skills directory:
-
-```bash
-mkdir -p ~/.gemini/skills/agy-bus-orchestrator
-cp ~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md ~/.gemini/skills/agy-bus-orchestrator/SKILL.md
-```
+> **Orchestrator Skill & CLI ready out of the box**: The installer automatically syncs [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md) into `~/.gemini/skills/agy-bus-orchestrator/` and exposes the `agy-bus` CLI on your `PATH`.
 
 ## MCP Tools & Resources
 
@@ -115,11 +110,11 @@ cp ~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md ~/.gemini/skills/agy-bus-orch
 
 | Type | Name | Description |
 | :--- | :--- | :--- |
-| Tool | `enqueue_task(...)` | Validates all 17 options and enqueues a task into SQLite; returns `task_id`, `status`, and `log_path` immediately |
-| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Returns `status`, `exit_code`, `<= 1500` char `summary`, `conversation_id`, `log_path`, and optional `log_tail`. Supports `wait_seconds` (`0..20`) to block briefly until completion |
-| Tool | `list_tasks(limit=10, status="")` | Lists recent tasks (`1..200`) with truncated prompt previews; optionally filters by `pending` / `running` / `done` / `failed` / `cancelled` |
-| Tool | `cancel_task(task_id)` | Cancels a task that is still in `pending` state |
-| Tool | `get_agy_capabilities()` | Reports Worker heartbeat liveness (`worker_alive`, `heartbeat_age_seconds`) and cached local `agy` metadata (`agy_version`, `models_raw`, `agents_raw`, `usage_raw`) |
+| Tool | `enqueue_task(...)` | Supports `preset` (`quick` / `plan` / `code` / `deep`) plus all `agy` CLI options; enqueues into SQLite and returns `task_id` & `log_path` immediately |
+| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Async non-blocking wait (`0..20s`); returns `status`, `elapsed_seconds`, `exit_code`, `summary`, `git_diff_stat`, `conversation_id`, and live `log_tail` |
+| Tool | `list_tasks(limit=10, status="")` | Lists recent tasks (`1..200`) with elapsed duration and truncated prompt previews |
+| Tool | `cancel_task(task_id)` | Cancels `pending` tasks immediately or gracefully terminates `running` process trees |
+| Tool | `get_agy_capabilities()` | Reports Worker heartbeat liveness and structured `models`, `agents`, and `usage` quota cache |
 | Resource | `agy://capabilities` | Read-only JSON resource mirroring `get_agy_capabilities()` |
 
 ### `enqueue_task` → `agy` CLI Parameter Mapping (All 17 Parameters)
@@ -149,9 +144,12 @@ cp ~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md ~/.gemini/skills/agy-bus-orch
 `agy-bus` ships a unified management CLI (`~/.agy-bus/.venv/bin/agy-bus` on macOS/Linux, `%USERPROFILE%\.agy-bus\.venv\Scripts\agy-bus.exe` on Windows):
 
 ```bash
-agy-bus doctor              # Verify Python, bus.db, agy CLI version, Worker heartbeat, and MCP path
-agy-bus status              # Show Worker ONLINE/OFFLINE status and recent task queue
-agy-bus status --status failed --limit 20
+agy-bus doctor              # Verify Python, bus.db, agy CLI, PATH, Skill sync, and Worker heartbeat
+agy-bus status              # Show Worker ONLINE/OFFLINE status, recent tasks, and durations
+agy-bus logs [task_id]      # Tail Worker background logs or inspect a specific task log
+agy-bus restart             # Restart the background Worker OS service
+agy-bus update              # Pull latest code, sync deps & Skill, and restart Worker
+agy-bus clean [--dry-run]   # Prune old terminal tasks & logs (default: 14 days, keep >=50)
 agy-bus worker              # Run the background Worker in the foreground
 agy-bus mcp                 # Run the stdio MCP server directly
 ```

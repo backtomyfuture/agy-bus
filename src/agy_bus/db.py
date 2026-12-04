@@ -1,4 +1,4 @@
-"""SQLite WAL state layer, atomic task claiming, and capabilities cache for agy-bus."""
+"""SQLite WAL state layer, atomic task claiming, retention pruning, and capabilities cache for agy-bus."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import os
 import sqlite3
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -117,6 +117,10 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("project", "TEXT"),
         ("remote_agent", "INTEGER NOT NULL DEFAULT 0"),
         ("skip_permissions", "INTEGER NOT NULL DEFAULT 0"),
+        ("started_at", "TEXT"),
+        ("pid", "INTEGER"),
+        ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+        ("git_diff_stat", "TEXT"),
     )
     for col, col_type in migrations:
         if col not in existing:
@@ -152,6 +156,10 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                 exit_code INTEGER,
                 summary TEXT,
                 log_path TEXT NOT NULL,
+                started_at TEXT,
+                pid INTEGER,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                git_diff_stat TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -176,6 +184,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     data["disable_slash_commands"] = bool(data.get("disable_slash_commands", 0))
     data["remote_agent"] = bool(data.get("remote_agent", 0))
     data["skip_permissions"] = bool(data.get("skip_permissions", 0))
+    data["cancel_requested"] = bool(data.get("cancel_requested", 0))
     raw_dirs = data.get("add_dirs")
     if isinstance(raw_dirs, str) and raw_dirs:
         try:
@@ -269,14 +278,18 @@ def enqueue_task(
                 json_schema, continue_latest, timeout_seconds,
                 disable_slash_commands, settings, project,
                 remote_agent, skip_permissions,
-                status, exit_code, summary, log_path, created_at, updated_at
+                status, exit_code, summary, log_path,
+                started_at, pid, cancel_requested, git_diff_stat,
+                created_at, updated_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?,
                 ?, ?,
-                'pending', NULL, NULL, ?, ?, ?
+                'pending', NULL, NULL, ?,
+                NULL, NULL, 0, NULL,
+                ?, ?
             );
             """,
             (
@@ -375,10 +388,12 @@ def claim_next_task(
         cur = conn.execute(
             """
             UPDATE tasks
-            SET status = 'running', updated_at = ?
+            SET status = 'running',
+                started_at = ?,
+                updated_at = ?
             WHERE id = ? AND status = 'pending';
             """,
-            (now, selected["id"]),
+            (now, now, selected["id"]),
         )
         if cur.rowcount != 1:
             conn.execute("ROLLBACK;")
@@ -397,17 +412,60 @@ def claim_next_task(
         conn.close()
 
 
+def set_task_pid(
+    task_id: str,
+    pid: int | None,
+    bus_dir: str | Path | None = None,
+) -> None:
+    """Record or clear the active subprocess PID for a running task."""
+    now = utc_now_iso()
+    conn = connect_db(bus_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(
+            """
+            UPDATE tasks
+            SET pid = ?, updated_at = ?
+            WHERE id = ?;
+            """,
+            (pid, now, task_id),
+        )
+        conn.execute("COMMIT;")
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+
+def is_cancel_requested(
+    task_id: str,
+    bus_dir: str | Path | None = None,
+) -> bool:
+    """Return True if cancellation has been requested for the given task."""
+    conn = connect_db(bus_dir)
+    try:
+        row = conn.execute(
+            "SELECT cancel_requested FROM tasks WHERE id = ?;",
+            (task_id,),
+        ).fetchone()
+        return bool(row["cancel_requested"]) if row is not None else False
+    finally:
+        conn.close()
+
+
 def complete_task(
     task_id: str,
     status: str,
     exit_code: int | None,
     summary: str,
     conversation_id: str | None = None,
+    git_diff_stat: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> None:
-    """Mark a running task as done or failed and persist summary/conversation_id."""
-    if status not in ("done", "failed"):
-        raise ValueError(f"Terminal status must be 'done' or 'failed', got: {status!r}")
+    """Mark a running task as done, failed, or cancelled and persist summary/diff metadata."""
+    if status not in ("done", "failed", "cancelled"):
+        raise ValueError(f"Terminal status must be 'done', 'failed', or 'cancelled', got: {status!r}")
 
     now = utc_now_iso()
     conn = connect_db(bus_dir)
@@ -420,10 +478,12 @@ def complete_task(
                 exit_code = ?,
                 summary = ?,
                 conversation_id = COALESCE(?, conversation_id),
+                git_diff_stat = COALESCE(?, git_diff_stat),
+                pid = NULL,
                 updated_at = ?
             WHERE id = ?;
             """,
-            (status, exit_code, summary, conversation_id, now, task_id),
+            (status, exit_code, summary, conversation_id, git_diff_stat, now, task_id),
         )
         conn.execute("COMMIT;")
     except Exception:
@@ -482,13 +542,16 @@ def list_tasks(
 
 
 def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, Any]:
-    """Cancel a task if it is still in pending status."""
+    """Cancel a pending task immediately, or signal the Worker to terminate a running task."""
     init_db(bus_dir)
     now = utc_now_iso()
     conn = connect_db(bus_dir)
     try:
         conn.execute("BEGIN IMMEDIATE;")
-        row = conn.execute("SELECT id, status FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+        row = conn.execute(
+            "SELECT id, status, cancel_requested FROM tasks WHERE id = ?;",
+            (task_id,),
+        ).fetchone()
         if row is None:
             conn.execute("COMMIT;")
             return {
@@ -498,31 +561,50 @@ def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, An
                 "message": f"Task not found: {task_id}",
             }
 
-        if row["status"] != "pending":
+        if row["status"] == "pending":
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'cancelled',
+                    cancel_requested = 1,
+                    summary = 'Cancelled by user before execution.',
+                    updated_at = ?
+                WHERE id = ? AND status = 'pending';
+                """,
+                (now, task_id),
+            )
             conn.execute("COMMIT;")
             return {
                 "task_id": task_id,
-                "cancelled": False,
-                "status": row["status"],
-                "message": f"Cannot cancel task in '{row['status']}' state (only 'pending' tasks can be cancelled).",
+                "cancelled": True,
+                "status": "cancelled",
+                "message": "Task cancelled before execution.",
             }
 
-        conn.execute(
-            """
-            UPDATE tasks
-            SET status = 'cancelled',
-                summary = 'Cancelled by user before execution.',
-                updated_at = ?
-            WHERE id = ? AND status = 'pending';
-            """,
-            (now, task_id),
-        )
+        if row["status"] == "running":
+            conn.execute(
+                """
+                UPDATE tasks
+                SET cancel_requested = 1,
+                    updated_at = ?
+                WHERE id = ? AND status = 'running';
+                """,
+                (now, task_id),
+            )
+            conn.execute("COMMIT;")
+            return {
+                "task_id": task_id,
+                "cancelled": True,
+                "status": "cancelling",
+                "message": "Cancellation requested for running task; Worker will terminate the process shortly.",
+            }
+
         conn.execute("COMMIT;")
         return {
             "task_id": task_id,
-            "cancelled": True,
-            "status": "cancelled",
-            "message": "Task cancelled.",
+            "cancelled": False,
+            "status": row["status"],
+            "message": f"Cannot cancel task in '{row['status']}' state (already finished).",
         }
     except Exception:
         conn.execute("ROLLBACK;")
@@ -545,6 +627,7 @@ def recover_stale_tasks(
             """
             UPDATE tasks
             SET status = 'failed',
+                pid = NULL,
                 summary = COALESCE(NULLIF(summary, ''), ?),
                 updated_at = ?
             WHERE status = 'running';
@@ -559,3 +642,79 @@ def recover_stale_tasks(
         raise
     finally:
         conn.close()
+
+
+def prune_tasks(
+    keep_days: int = 14,
+    keep_min: int = 50,
+    dry_run: bool = False,
+    bus_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Prune old terminal tasks and their log files while preserving at least keep_min recent tasks."""
+    safe_days = max(0, int(keep_days))
+    safe_min = max(0, int(keep_min))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=safe_days)).isoformat(timespec="milliseconds")
+
+    init_db(bus_dir)
+    conn = connect_db(bus_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        keep_rows = conn.execute(
+            """
+            SELECT id FROM tasks
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?;
+            """,
+            (safe_min,),
+        ).fetchall()
+        keep_ids = {r["id"] for r in keep_rows}
+
+        candidates = conn.execute(
+            """
+            SELECT id, log_path FROM tasks
+            WHERE status IN ('done', 'failed', 'cancelled')
+              AND updated_at < ?;
+            """,
+            (cutoff,),
+        ).fetchall()
+
+        to_delete = [r for r in candidates if r["id"] not in keep_ids]
+        deleted_tasks = len(to_delete)
+        deleted_logs = 0
+        freed_bytes = 0
+
+        for row in to_delete:
+            log_file = Path(row["log_path"])
+            if log_file.is_file():
+                try:
+                    size = log_file.stat().st_size
+                except OSError:
+                    size = 0
+                freed_bytes += size
+                deleted_logs += 1
+                if not dry_run:
+                    try:
+                        log_file.unlink()
+                    except OSError:
+                        pass
+
+        if not dry_run and to_delete:
+            conn.executemany(
+                "DELETE FROM tasks WHERE id = ?;",
+                [(r["id"],) for r in to_delete],
+            )
+        conn.execute("COMMIT;")
+    except Exception:
+        conn.execute("ROLLBACK;")
+        raise
+    finally:
+        conn.close()
+
+    return {
+        "deleted_tasks": deleted_tasks,
+        "deleted_logs": deleted_logs,
+        "freed_bytes": freed_bytes,
+        "dry_run": bool(dry_run),
+        "keep_days": safe_days,
+        "keep_min": safe_min,
+    }

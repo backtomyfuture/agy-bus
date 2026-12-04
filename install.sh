@@ -34,6 +34,7 @@ Options / 选项:
   --dir <path>                 Install directory (default: $HOME/.agy-bus, or env AGY_BUS_INSTALL_DIR)
   --no-service                 Skip installing/starting background service (LaunchAgent / systemd --user)
   --service                    Install and start background service (enabled by default)
+  --no-skill                   Skip syncing ~/.gemini/skills/agy-bus-orchestrator/SKILL.md
   --allow-skip-permissions     Set AGY_ALLOW_SKIP_PERMISSIONS=1 in the background service environment
   --uninstall, --uninstall-service
                                Stop and remove the background service
@@ -157,6 +158,7 @@ copy_to_clipboard() {
 
 INSTALL_DIR="${AGY_BUS_INSTALL_DIR:-}"
 INSTALL_SERVICE=1
+INSTALL_SKILL=1
 UNINSTALL_SERVICE=0
 ALLOW_SKIP_PERMISSIONS=0
 
@@ -186,6 +188,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-service)
       INSTALL_SERVICE=0
+      shift
+      ;;
+    --no-skill)
+      INSTALL_SKILL=0
       shift
       ;;
     --allow-skip-permissions)
@@ -372,6 +378,21 @@ EOF
   fi
 fi
 
+# Expose `agy-bus` in ~/.local/bin for direct CLI usage
+LOCAL_BIN="$HOME/.local/bin"
+mkdir -p "$LOCAL_BIN"
+ln -sf "$CLI_CMD" "$LOCAL_BIN/agy-bus"
+
+# Sync orchestrator Skill into ~/.gemini/skills/agy-bus-orchestrator by default
+SKILL_SRC="$PROJECT_DIR/skills/agy-bus-orchestrator/SKILL.md"
+SKILL_DST="$HOME/.gemini/skills/agy-bus-orchestrator/SKILL.md"
+SKILL_NOTE="skipped"
+if [[ "$INSTALL_SKILL" -eq 1 && -f "$SKILL_SRC" ]]; then
+  mkdir -p "$(dirname "$SKILL_DST")"
+  cp "$SKILL_SRC" "$SKILL_DST"
+  SKILL_NOTE="synced ($SKILL_DST)"
+fi
+
 COPIED_NOTE="$(copy_to_clipboard "$MCP_CMD")"
 
 echo ""
@@ -389,6 +410,7 @@ case "$SERVICE_STATE" in
     echo "✅ agy-bus installed (background service skipped; dir: ${PROJECT_DIR})"
     ;;
 esac
+echo "   CLI symlink: ${LOCAL_BIN}/agy-bus | Orchestrator Skill: ${SKILL_NOTE}"
 
 cat <<EOF
 
@@ -399,8 +421,10 @@ Next Step — Add Local MCP in Gemini Desktop (Task Mode → Connected Apps → 
   - Allow full file access: Checked (or add ${PROJECT_DIR} to Connected Folders)
 
 Diagnostics & Management:
-  - Health check:           ${CLI_CMD} doctor
-  - Queue status:           ${CLI_CMD} status
-  - Foreground worker:      ${WORKER_CMD}
+  - Health check:           agy-bus doctor   (or ${CLI_CMD} doctor)
+  - Queue status:           agy-bus status
+  - View logs:              agy-bus logs [task_id]
+  - Restart / Update:       agy-bus restart  |  agy-bus update
+  - Prune old logs:         agy-bus clean
   - Uninstall service:      ${PROJECT_DIR}/install.sh --uninstall
 EOF

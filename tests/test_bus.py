@@ -1,7 +1,8 @@
-"""Automated tests for agy-bus: SQLite WAL state, concurrency, mock agy worker, and stdio MCP."""
+"""Automated tests for agy-bus: SQLite WAL state, concurrency, streaming logs, cancellation, git diff, and stdio MCP."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
@@ -14,7 +15,15 @@ from pathlib import Path
 import pytest
 
 from agy_bus import db, mcp_server
-from agy_bus.worker import MAX_SUMMARY_CHARS, AgyBusWorker, WorkerConfig, parse_agy_output
+from agy_bus.worker import (
+    MAX_SUMMARY_CHARS,
+    AgyBusWorker,
+    WorkerConfig,
+    parse_agents_output,
+    parse_agy_output,
+    parse_models_output,
+    parse_usage_output,
+)
 
 MOCK_AGY_SCRIPT = r"""#!/usr/bin/env python3
 import json
@@ -25,16 +34,16 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if args == ["--version"]:
-    print("agy 1.5.21-mock")
+    print("agy 1.5.23-mock")
     sys.exit(0)
 if args == ["models"]:
-    print("gemini-2.5-pro\ngemini-2.5-flash")
+    print("gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-2.5-flash\tGemini 2.5 Flash")
     sys.exit(0)
 if args == ["agents"]:
     print("default\ncoder\nreviewer")
     sys.exit(0)
 if args == ["usage"]:
-    print("quota: ok")
+    print("Gemini Models\tWeekly Limit Remaining\t80%\t2026-12-08T08:50:23Z")
     sys.exit(0)
 
 prompt = ""
@@ -66,6 +75,17 @@ for token in prompt.split():
         k, v = token.split("=", 1)
         cfg[k] = v
 
+if "stream_lines" in cfg:
+    count = int(cfg["stream_lines"])
+    step = float(cfg.get("step", "0.1"))
+    for idx in range(count):
+        print(f"live-progress-line-{idx}", flush=True)
+        time.sleep(step)
+
+if "touch_file" in cfg:
+    target = Path(os.getcwd()) / cfg["touch_file"]
+    target.write_text("modified by mock agy\n", encoding="utf-8")
+
 start_ts = time.time()
 sleep_sec = float(cfg.get("sleep", "0"))
 if sleep_sec > 0:
@@ -90,17 +110,17 @@ if fmt == "json":
         "conversation_id": cfg.get("conv", conversation or "conv-json-001"),
         "result": f"OK cwd={Path(os.getcwd()).name} mode={mode} sandbox={has_sandbox} conv={conversation}",
     }
-    print(json.dumps(payload))
+    print(json.dumps(payload), flush=True)
 elif fmt == "ndjson":
-    print(json.dumps({"event": "start", "conversation_id": "conv-ndjson-002"}))
-    print(json.dumps({"event": "progress", "message": "working..."}))
-    print(json.dumps({"event": "final", "result": "NDJSON final summary"}))
+    print(json.dumps({"event": "start", "conversation_id": "conv-ndjson-002"}), flush=True)
+    print(json.dumps({"event": "progress", "message": "working..."}), flush=True)
+    print(json.dumps({"event": "final", "result": "NDJSON final summary"}), flush=True)
 elif fmt == "text":
-    print("Plain text fallback output from mock agy")
+    print("Plain text fallback output from mock agy", flush=True)
 elif fmt == "long":
-    print(json.dumps({"conversation_id": "conv-long-003", "result": "A" * 3000}))
+    print(json.dumps({"conversation_id": "conv-long-003", "result": "A" * 3000}), flush=True)
 elif fmt == "stderr_fail":
-    print("fatal mock error on stderr", file=sys.stderr)
+    print("fatal mock error on stderr", file=sys.stderr, flush=True)
 
 sys.exit(exit_code)
 """
@@ -189,7 +209,6 @@ def test_same_cwd_serial_and_different_cwd_concurrent(tmp_path: Path, mock_agy: 
     repo_b.mkdir()
     trace_file = tmp_path / "trace.jsonl"
 
-    # Two tasks in repo_a (must serialize) + one task in repo_b (must run concurrently with repo_a)
     t_a1 = db.enqueue_task(prompt=f"tag=a1 sleep=0.35 trace={trace_file}", cwd=str(repo_a), bus_dir=bus_dir)
     t_a2 = db.enqueue_task(prompt=f"tag=a2 sleep=0.35 trace={trace_file}", cwd=str(repo_a), bus_dir=bus_dir)
     t_b1 = db.enqueue_task(prompt=f"tag=b1 sleep=0.35 trace={trace_file}", cwd=str(repo_b), bus_dir=bus_dir)
@@ -224,11 +243,8 @@ def test_same_cwd_serial_and_different_cwd_concurrent(tmp_path: Path, mock_agy: 
         if line.strip()
     }
     assert set(records.keys()) == {"a1", "a2", "b1"}
-
-    # Same cwd: a2 must start AFTER a1 ends
     assert records["a2"]["start"] >= records["a1"]["end"] - 0.01
 
-    # Different cwd: a1 and b1 must overlap in time
     overlap_start = max(records["a1"]["start"], records["b1"]["start"])
     overlap_end = min(records["a1"]["end"], records["b1"]["end"])
     assert overlap_end > overlap_start
@@ -239,7 +255,7 @@ def test_timeout_and_nonzero_exit_marked_failed(tmp_path: Path, mock_agy: Path) 
     repo = tmp_path / "repo"
     repo.mkdir()
 
-    t_timeout = db.enqueue_task(prompt="sleep=3 fmt=text", cwd=str(repo), bus_dir=bus_dir)
+    t_timeout = db.enqueue_task(prompt="sleep=4 fmt=text", cwd=str(repo), bus_dir=bus_dir)
     t_fail = db.enqueue_task(prompt="exit=42 fmt=stderr_fail", cwd=str(repo), bus_dir=bus_dir)
 
     worker = AgyBusWorker(
@@ -276,6 +292,57 @@ def test_timeout_and_nonzero_exit_marked_failed(tmp_path: Path, mock_agy: Path) 
     assert "fatal mock error" in r_fail["summary"]
 
 
+def test_live_log_streaming_and_cancel_running_task(tmp_path: Path, mock_agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bus_dir = tmp_path / "bus_stream"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+
+    enq = mcp_server.enqueue_task(
+        prompt="stream_lines=30 step=0.2 fmt=text",
+        cwd=str(repo),
+    )
+    task_id = enq["task_id"]
+
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            agy_bin=str(mock_agy),
+            poll_interval=0.05,
+            max_workers=1,
+            task_timeout=15,
+            notify=False,
+        )
+    )
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        # Wait until live output appears in the log while task is still running
+        saw_live_line = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st = asyncio.run(mcp_server.get_task_status(task_id, include_log_tail=True, tail_lines=20))
+            if st["status"] == "running" and "live-progress-line-0" in st.get("log_tail", ""):
+                saw_live_line = True
+                assert st["elapsed_seconds"] is not None
+                break
+            time.sleep(0.1)
+        assert saw_live_line, "Expected live streaming output while task is still running"
+
+        # Cancel the running task
+        cancel_res = mcp_server.cancel_task(task_id)
+        assert cancel_res["cancelled"] is True
+        assert cancel_res["status"] == "cancelling"
+
+        res = _wait_for_statuses(bus_dir, [task_id], {"cancelled", "failed", "done"}, timeout=6.0)
+        final = res[task_id]
+        assert final["status"] == "cancelled"
+        assert "cancelled by user" in (final["summary"] or "").lower()
+    finally:
+        worker.stop()
+        thread.join(timeout=5)
+
+
 def test_cancel_task_and_recover_stale_tasks(tmp_path: Path) -> None:
     bus_dir = tmp_path / "bus"
     repo = tmp_path / "repo"
@@ -286,21 +353,21 @@ def test_cancel_task_and_recover_stale_tasks(tmp_path: Path) -> None:
     assert cancel_res["cancelled"] is True
     assert cancel_res["status"] == "cancelled"
 
-    # Second cancel fails because it's no longer pending
+    # Second cancel fails because it's already cancelled
     cancel_again = db.cancel_task(t1["task_id"], bus_dir=bus_dir)
     assert cancel_again["cancelled"] is False
     assert cancel_again["status"] == "cancelled"
 
-    # Simulate a task left in 'running' state by a crashed worker
+    # Running task accepts cancel request with status='cancelling'
     t2 = db.enqueue_task(prompt="stale running task", cwd=str(repo), bus_dir=bus_dir)
     claimed = db.claim_next_task(busy_cwds=set(), bus_dir=bus_dir)
     assert claimed is not None and claimed["id"] == t2["task_id"]
     assert claimed["status"] == "running"
 
-    # Cannot cancel a running task
     cancel_running = db.cancel_task(t2["task_id"], bus_dir=bus_dir)
-    assert cancel_running["cancelled"] is False
-    assert cancel_running["status"] == "running"
+    assert cancel_running["cancelled"] is True
+    assert cancel_running["status"] == "cancelling"
+    assert db.is_cancel_requested(t2["task_id"], bus_dir=bus_dir) is True
 
     recovered_count = db.recover_stale_tasks(bus_dir=bus_dir)
     assert recovered_count == 1
@@ -321,15 +388,14 @@ def test_mcp_tools_direct_and_log_tail(tmp_path: Path, monkeypatch: pytest.Monke
     assert enq["mode"] == "plan"
     assert enq["use_sandbox"] is False
 
-    # Write synthetic log file to verify include_log_tail toggle
     Path(enq["log_path"]).write_text("line1\nline2\nline3\n", encoding="utf-8")
 
-    st_no_tail = mcp_server.get_task_status(enq["task_id"], include_log_tail=False)
+    st_no_tail = asyncio.run(mcp_server.get_task_status(enq["task_id"], include_log_tail=False))
     assert st_no_tail["found"] is True
     assert "log_tail" not in st_no_tail
     assert "hint" in st_no_tail
 
-    st_tail = mcp_server.get_task_status(enq["task_id"], include_log_tail=True, tail_lines=2)
+    st_tail = asyncio.run(mcp_server.get_task_status(enq["task_id"], include_log_tail=True, tail_lines=2))
     assert st_tail["log_tail"] == "line2\nline3\n"
 
     listed = mcp_server.list_tasks(limit=5, status="pending")
@@ -341,14 +407,145 @@ def test_mcp_tools_direct_and_log_tail(tmp_path: Path, monkeypatch: pytest.Monke
     assert cancelled["cancelled"] is True
 
 
-def test_parse_agy_output_plain_text_fallback() -> None:
+def test_async_get_task_status_non_blocking_parallel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bus_dir = tmp_path / "bus_async"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+
+    t1 = mcp_server.enqueue_task(prompt="pending 1", cwd=str(repo))
+    t2 = mcp_server.enqueue_task(prompt="pending 2", cwd=str(repo))
+
+    async def _poll_both() -> tuple[dict, dict]:
+        return await asyncio.gather(
+            mcp_server.get_task_status(t1["task_id"], wait_seconds=1),
+            mcp_server.get_task_status(t2["task_id"], wait_seconds=1),
+        )
+
+    start = time.monotonic()
+    r1, r2 = asyncio.run(_poll_both())
+    elapsed = time.monotonic() - start
+    assert r1["status"] == "pending" and r2["status"] == "pending"
+    # Parallel async waits of 1s each should finish well under 1.8s (serial would take >=2.0s)
+    assert elapsed < 1.8
+
+
+def test_git_diff_stat_preset_and_structured_capabilities(
+    tmp_path: Path,
+    mock_agy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus_dir = tmp_path / "bus_git"
+    repo = tmp_path / "git_repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+
+    # Initialize a tiny git repo with one committed file
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    (repo / "app.py").write_text("print('v1')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    # Test preset + model-with-tier suppression of redundant effort
+    enq_plan = mcp_server.enqueue_task(
+        prompt="fmt=json",
+        cwd=str(repo),
+        preset="plan",
+        model="gemini-4-hydrogen-high",
+    )
+    assert enq_plan["mode"] == "plan"
+    assert enq_plan["effort"] is None  # Suppressed because model already ends with -high
+
+    enq_edit = mcp_server.enqueue_task(
+        prompt="fmt=json touch_file=app.py",
+        cwd=str(repo),
+        preset="code",
+    )
+    assert enq_edit["mode"] == "auto"
+
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            agy_bin=str(mock_agy),
+            poll_interval=0.05,
+            max_workers=1,
+            task_timeout=10,
+            notify=False,
+        )
+    )
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        res = _wait_for_statuses(bus_dir, [enq_plan["task_id"], enq_edit["task_id"]], {"done", "failed"})
+        assert res[enq_edit["task_id"]]["status"] == "done"
+        diff_stat = res[enq_edit["task_id"]]["git_diff_stat"] or ""
+        assert "app.py" in diff_stat
+
+        caps = mcp_server.get_agy_capabilities()
+        assert caps["worker_alive"] is True
+        assert caps["models"][0] == {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)"}
+        assert caps["agents"] == ["default", "coder", "reviewer"]
+        assert caps["usage"][0]["group"] == "Gemini Models"
+        assert caps["usage"][0]["remaining"] == "80%"
+    finally:
+        worker.stop()
+        thread.join(timeout=5)
+
+
+def test_prune_tasks_respects_keep_min_and_days(tmp_path: Path) -> None:
+    bus_dir = tmp_path / "bus_prune"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    ids = []
+    for i in range(4):
+        t = db.enqueue_task(prompt=f"task {i}", cwd=str(repo), bus_dir=bus_dir)
+        Path(t["log_path"]).write_text(f"log content {i}\n", encoding="utf-8")
+        db.complete_task(t["task_id"], "done", 0, f"done {i}", bus_dir=bus_dir)
+        ids.append(t["task_id"])
+
+    # Age the first 3 tasks beyond 30 days
+    conn = db.connect_db(bus_dir)
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        for tid in ids[:3]:
+            conn.execute("UPDATE tasks SET updated_at = '2020-01-01T00:00:00.000+00:00' WHERE id = ?;", (tid,))
+        conn.execute("COMMIT;")
+    finally:
+        conn.close()
+
+    # Dry run keeping at least 2 tasks should target the 2 oldest
+    preview = db.prune_tasks(keep_days=14, keep_min=2, dry_run=True, bus_dir=bus_dir)
+    assert preview["deleted_tasks"] == 2
+    assert preview["deleted_logs"] == 2
+    assert len(db.list_tasks(limit=10, bus_dir=bus_dir)) == 4
+
+    # Actual prune
+    actual = db.prune_tasks(keep_days=14, keep_min=2, dry_run=False, bus_dir=bus_dir)
+    assert actual["deleted_tasks"] == 2
+    remaining = db.list_tasks(limit=10, bus_dir=bus_dir)
+    assert len(remaining) == 2
+
+
+def test_parse_helpers() -> None:
     conv_id, summary = parse_agy_output("simple plain output", "")
     assert conv_id is None
     assert summary == "simple plain output"
 
+    assert parse_models_output("m1\tModel One\nm2") == [
+        {"id": "m1", "label": "Model One"},
+        {"id": "m2", "label": "m2"},
+    ]
+    assert parse_agents_output("a1\na2\tdesc") == ["a1", "a2"]
+    assert parse_usage_output("Gemini\tWeekly\t50%\t2026-12-08Z") == [
+        {"group": "Gemini", "metric": "Weekly", "remaining": "50%", "reset_at": "2026-12-08Z"}
+    ]
+
 
 def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
-    """Verify stdio JSON-RPC initialize + tools/list returns all 5 tools with clean stdout."""
+    """Verify stdio JSON-RPC initialize + tools/list returns all 5 tools with clean stdout and no anyOf/outputSchema."""
     bus_dir = tmp_path / "bus_stdio"
     env = os.environ.copy()
     env["AGY_BUS_DIR"] = str(bus_dir)
@@ -445,11 +642,9 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
     task = db.get_task(enq["task_id"], bus_dir=bus_dir)
     assert task is not None
 
-    # Guard: skip_permissions must fail when Worker does not opt in
     with pytest.raises(PermissionError, match="AGY_ALLOW_SKIP_PERMISSIONS"):
         build_agy_command(task, str(mock_agy), allow_skip_permissions=False)
 
-    # Allowed when Worker opts in
     cmd = build_agy_command(task, str(mock_agy), allow_skip_permissions=True)
     assert "--model" in cmd and "gemini-2.5-pro" in cmd
     assert "--effort" in cmd and "high" in cmd
@@ -465,7 +660,6 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
     assert "--remote-agent" in cmd
     assert "--dangerously-skip-permissions" in cmd
 
-    # Mutual exclusivity check: conversation_id + continue_latest
     with pytest.raises(ValueError, match="mutually exclusive"):
         db.enqueue_task(
             prompt="bad",
@@ -489,7 +683,7 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
     thread = threading.Thread(target=worker.run_forever, daemon=True)
     thread.start()
     try:
-        st = mcp_server.get_task_status(enq["task_id"], wait_seconds=5)
+        st = asyncio.run(mcp_server.get_task_status(enq["task_id"], wait_seconds=5))
         assert st["status"] == "done"
         assert st["model"] == "gemini-2.5-pro"
         assert st["effort"] == "high"
@@ -500,9 +694,9 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
 
         caps = mcp_server.get_agy_capabilities()
         assert caps["worker_alive"] is True
-        assert caps["agy_version"] == "agy 1.5.21-mock"
-        assert "gemini-2.5-pro" in (caps["models_raw"] or "")
-        assert "coder" in (caps["agents_raw"] or "")
+        assert caps["agy_version"] == "agy 1.5.23-mock"
+        assert any(m["id"] == "gemini-4-hydrogen-high" for m in caps["models"])
+        assert "coder" in caps["agents"]
         assert caps["allow_skip_permissions"] is True
     finally:
         worker.stop()

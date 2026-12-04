@@ -45,8 +45,8 @@
 | **沙箱与鉴权** | 受限于 MCP 沙箱（缺少完整 `PATH`、SSH、钥匙串与 `agy` 登录态） | Worker 原生运行在宿主机，完整继承 Git、SSH 与 `agy` 凭据 |
 | **上下文膨胀** | 终端海量日志与 Diff 直接灌入对话，迅速撑爆上下文窗口 | **传引用不传全文**：仅返回 `<= 1500` 字摘要、`conversation_id` 与 `log_path` |
 | **并发与安全** | 串行效率低，或并发修改同一仓库导致 Git 冲突 | **同 `cwd` 原子互斥**（`BEGIN IMMEDIATE`）保证安全，不同仓库自动并发 |
-| **长任务稳定性** | Stdio MCP 调用在数分钟构建时容易超时或卡死客户端界面 | 毫秒级入队 + `wait_seconds`（`0..20s`）短阻塞等待 + 异常重启自动恢复 |
-| **模型与 Agent 探测** | 客户端只能盲猜 `--model` / `--agent` 参数，或在沙箱中探测失败 | Worker 周期性探测本机 `agy` 元数据，通过 `get_agy_capabilities()` 与 `agy://capabilities` 暴露 |
+| **长任务与实时可控** | Stdio MCP 调用容易超时、黑盒等待且无法终止运行中任务 | 实时流式日志 + 异步非阻塞 `wait_seconds` + 运行中任务随时可 `cancel_task` + 完成后自动附带 `git_diff_stat` |
+| **模型与 Agent 探测** | 客户端只能盲猜 `--model` / `--agent` 参数，或在沙箱中探测失败 | Worker 周期性探测本机 `agy` 元数据，通过 `get_agy_capabilities()` 暴露结构化 `models` / `agents` / `usage` |
 
 ## 快速开始
 
@@ -74,12 +74,14 @@ irm https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.ps1 | 
 **macOS / Linux (`install.sh`)**：
 - `--dir <path>` — 指定安装目录（默认：`~/.agy-bus`，或环境变量 `AGY_BUS_INSTALL_DIR`）
 - `--no-service` — 仅安装依赖并运行测试，不注册 `LaunchAgent` / `systemd --user`
+- `--no-skill` — 跳过自动同步 `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`
 - `--allow-skip-permissions` — 在后台服务环境变量中写入 `AGY_ALLOW_SKIP_PERMISSIONS=1`
 - `--uninstall` — 停止并卸载后台常驻服务
 
 **Windows (`install.ps1`)**：
 - `-Dir <path>` — 指定安装目录（默认：`%USERPROFILE%\.agy-bus`）
 - `-NoService` — 跳过注册 `AgyBusWorker` 计划任务
+- `-NoSkill` — 跳过自动同步 `%USERPROFILE%\.gemini\skills\agy-bus-orchestrator\SKILL.md`
 - `-AllowSkipPermissions` — 在 `scripts\run-worker.ps1` 中写入 `AGY_ALLOW_SKIP_PERMISSIONS=1`
 - `-Uninstall` — 停止并移除 `AgyBusWorker` 计划任务
 
@@ -100,14 +102,7 @@ irm https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.ps1 | 
 > **为什么直接指向 `.venv/bin/agy-bus-mcp` 而不是用 `uv run`？**
 > 跳过 `uv` 启动与缓存目录读取可实现**毫秒级 MCP 握手**，无论是否勾选全盘文件访问都可稳定运行。
 
-### 第 3 步：可选安装编排 Skill
-
-为获得最佳的多仓库并发编排、Plan-Then-Execute 流程与 Prompt 规范，可将 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md) 复制到你的 Gemini / Antigravity Skills 目录：
-
-```bash
-mkdir -p ~/.gemini/skills/agy-bus-orchestrator
-cp ~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md ~/.gemini/skills/agy-bus-orchestrator/SKILL.md
-```
+> **编排 Skill 与命令行已自动就绪**：安装脚本默认已将 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md) 同步至 `~/.gemini/skills/agy-bus-orchestrator/`，并配置了 `agy-bus` 命令入口。
 
 ## MCP 工具与资源列表
 
@@ -115,11 +110,11 @@ cp ~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md ~/.gemini/skills/agy-bus-orch
 
 | 类型 | 名称 | 说明 |
 | :--- | :--- | :--- |
-| Tool | `enqueue_task(...)` | 校验全部 17 个参数并写入 SQLite 队列，毫秒级返回 `task_id`、`status` 与 `log_path` |
-| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 返回 `status`、`exit_code`、`<= 1500` 字 `summary`、`conversation_id`、`log_path` 及可选 `log_tail`；支持 `wait_seconds`（`0..20` 秒）短阻塞等待至结束 |
-| Tool | `list_tasks(limit=10, status="")` | 列出最近任务（`1..200`）与截断后的 prompt 预览；支持按 `pending` / `running` / `done` / `failed` / `cancelled` 过滤 |
-| Tool | `cancel_task(task_id)` | 取消尚处于 `pending` 状态的任务 |
-| Tool | `get_agy_capabilities()` | 返回后台 Worker 心跳存活状态（`worker_alive`、`heartbeat_age_seconds`）及缓存的本机 `agy` 元数据（`agy_version`、`models_raw`、`agents_raw`、`usage_raw`） |
+| Tool | `enqueue_task(...)` | 支持 `preset`（`quick` / `plan` / `code` / `deep`）与完整 `agy` CLI 参数，毫秒级入队并返回 `task_id` 与 `log_path` |
+| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 异步非阻塞等待（`0..20s`），返回 `status`、`elapsed_seconds`、`exit_code`、`summary`、`git_diff_stat`、`conversation_id` 与实时流式 `log_tail` |
+| Tool | `list_tasks(limit=10, status="")` | 列出最近任务（`1..200`）、耗时与 prompt 预览；支持按状态过滤 |
+| Tool | `cancel_task(task_id)` | 取消 `pending` 任务，或优雅终止正在 `running` 的任务进程树 |
+| Tool | `get_agy_capabilities()` | 返回 Worker 心跳存活状态及结构化 `models`、`agents`、`usage` 配额缓存 |
 | Resource | `agy://capabilities` | 只读 JSON 资源，返回与 `get_agy_capabilities()` 相同的 Worker 存活状态与 `agy` 能力缓存 |
 
 ### `enqueue_task` → `agy` CLI 参数完整映射（全部 17 项）
@@ -149,9 +144,12 @@ cp ~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md ~/.gemini/skills/agy-bus-orch
 `agy-bus` 提供统一命令行入口（macOS/Linux：`~/.agy-bus/.venv/bin/agy-bus`，Windows：`%USERPROFILE%\.agy-bus\.venv\Scripts\agy-bus.exe`）：
 
 ```bash
-agy-bus doctor              # 一键体检：Python、bus.db、agy CLI 版本、Worker 心跳与 MCP 命令路径
-agy-bus status              # 查看 Worker ONLINE/OFFLINE 状态与近期任务队列
-agy-bus status --status failed --limit 20
+agy-bus doctor              # 一键体检：Python、bus.db、agy CLI、PATH、Skill 同步与 Worker 心跳
+agy-bus status              # 查看 Worker ONLINE/OFFLINE 状态与近期任务队列及耗时
+agy-bus logs [task_id]      # 查看 Worker 后台日志或指定任务的实时日志
+agy-bus restart             # 一键重启后台 Worker 常驻服务
+agy-bus update              # 拉取最新代码、同步依赖与 Skill 并重启 Worker
+agy-bus clean [--dry-run]   # 清理过期终态任务与日志（默认保留 14 天且至少 50 条）
 agy-bus worker              # 在前台直接启动后台 Worker（便于调试）
 agy-bus mcp                 # 直接运行 stdio MCP Server
 ```
