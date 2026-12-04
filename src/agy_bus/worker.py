@@ -2,8 +2,9 @@
 
 Polls the SQLite queue, spawns `agy` CLI subprocesses concurrently across
 different working directories (while serializing tasks targeting the same cwd),
-persists full logs, writes concise summaries back to SQLite, and maintains a
-cached `capabilities.json` (agy version, models, agents, usage, heartbeat).
+streams logs in real time, supports cancelling running tasks cleanly, collects
+git diff summaries, writes concise summaries back to SQLite, and maintains a
+cached `capabilities.json` (agy version, structured models/agents/usage, heartbeat).
 
 Cross-platform: supports macOS, Linux, and Windows.
 """
@@ -23,7 +24,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from agy_bus import db
 
@@ -66,7 +67,11 @@ DEFAULT_MAX_WORKERS = 2
 DEFAULT_TASK_TIMEOUT = 1800
 DEFAULT_CAPABILITIES_INTERVAL = 600.0
 DEFAULT_HEARTBEAT_INTERVAL = 20.0
+DEFAULT_PRUNE_INTERVAL = 86400.0
+DEFAULT_RETENTION_DAYS = 14
+DEFAULT_RETENTION_MIN = 50
 MAX_SUMMARY_CHARS = 1500
+MAX_GIT_DIFF_CHARS = 600
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
@@ -87,6 +92,9 @@ class WorkerConfig:
     allow_skip_permissions: bool = False
     capabilities_interval: float = DEFAULT_CAPABILITIES_INTERVAL
     heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL
+    prune_interval: float = DEFAULT_PRUNE_INTERVAL
+    retention_days: int = DEFAULT_RETENTION_DAYS
+    retention_min: int = DEFAULT_RETENTION_MIN
 
     @classmethod
     def from_env(cls) -> "WorkerConfig":
@@ -102,6 +110,8 @@ class WorkerConfig:
                 30.0,
                 float(os.environ.get("AGY_CAPABILITIES_INTERVAL", str(DEFAULT_CAPABILITIES_INTERVAL))),
             ),
+            retention_days=max(0, int(os.environ.get("AGY_RETENTION_DAYS", str(DEFAULT_RETENTION_DAYS)))),
+            retention_min=max(0, int(os.environ.get("AGY_RETENTION_MIN", str(DEFAULT_RETENTION_MIN)))),
         )
 
 
@@ -207,6 +217,62 @@ def parse_agy_output(stdout: str, stderr: str) -> tuple[str | None, str]:
     return conv_id, truncate_summary(summary_text, MAX_SUMMARY_CHARS)
 
 
+def parse_models_output(raw: str | None) -> list[dict[str, str]]:
+    """Parse `agy models` TSV or plain-line output into structured model entries."""
+    if not raw:
+        return []
+    models: list[dict[str, str]] = []
+    for line in raw.splitlines():
+        line_s = line.strip()
+        if not line_s:
+            continue
+        if "\t" in line_s:
+            model_id, label = line_s.split("\t", 1)
+            models.append({"id": model_id.strip(), "label": label.strip()})
+        else:
+            models.append({"id": line_s, "label": line_s})
+    return models
+
+
+def parse_agents_output(raw: str | None) -> list[str]:
+    """Parse `agy agents` output into a clean list of agent names."""
+    if not raw:
+        return []
+    agents: list[str] = []
+    for line in raw.splitlines():
+        line_s = line.strip()
+        if not line_s:
+            continue
+        name = line_s.split("\t", 1)[0].strip()
+        if name:
+            agents.append(name)
+    return agents
+
+
+def parse_usage_output(raw: str | None) -> list[dict[str, str]]:
+    """Parse `agy usage` TSV output into structured quota rows."""
+    if not raw:
+        return []
+    rows: list[dict[str, str]] = []
+    for line in raw.splitlines():
+        line_s = line.strip()
+        if not line_s:
+            continue
+        parts = [p.strip() for p in line_s.split("\t")]
+        if len(parts) >= 3:
+            entry = {
+                "group": parts[0],
+                "metric": parts[1],
+                "remaining": parts[2],
+            }
+            if len(parts) >= 4 and parts[3]:
+                entry["reset_at"] = parts[3]
+            rows.append(entry)
+        else:
+            rows.append({"raw": line_s})
+    return rows
+
+
 def build_agy_command(
     task: dict[str, Any],
     agy_bin: str,
@@ -305,10 +371,86 @@ def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str,
         "max_workers": config.max_workers,
         "default_task_timeout": config.task_timeout,
         "allow_skip_permissions": config.allow_skip_permissions,
+        "models": parse_models_output(models_out),
+        "agents": parse_agents_output(agents_out),
+        "usage": parse_usage_output(usage_out),
         "models_raw": truncate_summary(models_out, 2000) if models_out else None,
         "agents_raw": truncate_summary(agents_out, 2000) if agents_out else None,
         "usage_raw": truncate_summary(usage_out, 1000) if usage_out else None,
     }
+
+
+def collect_git_diff_stat(cwd: str) -> str | None:
+    """Collect a compact git status + diff stat snapshot if cwd is a git repository."""
+    git_bin = shutil.which("git")
+    if not git_bin or not Path(cwd).is_dir():
+        return None
+    try:
+        status_proc = subprocess.run(
+            [git_bin, "status", "--short"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if status_proc.returncode != 0:
+            return None
+        diff_proc = subprocess.run(
+            [git_bin, "diff", "--stat"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        parts: list[str] = []
+        status_out = (status_proc.stdout or "").strip()
+        diff_out = (diff_proc.stdout or "").strip() if diff_proc.returncode == 0 else ""
+        if status_out:
+            parts.append(status_out)
+        if diff_out:
+            parts.append(diff_out)
+        if not parts:
+            return None
+        return truncate_summary("\n\n".join(parts), MAX_GIT_DIFF_CHARS)
+    except Exception:
+        return None
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str], grace_seconds: float = 3.0) -> None:
+    """Gracefully terminate a subprocess and its process group, escalating to kill if needed."""
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.terminate()
+
+        deadline = time.monotonic() + grace_seconds
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            except OSError:
+                proc.kill()
+    except Exception as exc:
+        logger.debug("Process termination error for pid=%s: %s", proc.pid, exc)
 
 
 def send_notification(title: str, message: str) -> None:
@@ -356,6 +498,7 @@ class AgyBusWorker:
         self._cached_capabilities: dict[str, Any] = {}
         self._last_capabilities_ts = 0.0
         self._last_heartbeat_ts = 0.0
+        self._last_prune_ts = 0.0
 
     def stop(self) -> None:
         """Signal the polling loop to stop claiming new tasks."""
@@ -380,43 +523,54 @@ class AgyBusWorker:
             except Exception as exc:
                 logger.debug("Failed to update worker heartbeat: %s", exc)
 
-    def _write_log(
-        self,
-        log_path: str,
-        task: dict[str, Any],
-        cmd: list[str],
-        stdout: str,
-        stderr: str,
-        exit_code: int | None,
-        note: str | None = None,
-    ) -> None:
-        path = Path(log_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [
-            f"=== agy-bus task: {task['id']} ===",
-            f"timestamp: {db.utc_now_iso()}",
-            f"cwd: {task['cwd']}",
-            f"mode: {task['mode']} | use_sandbox: {task['use_sandbox']} | conversation_id: {task.get('conversation_id')}",
-            f"command: {cmd!r}",
-            f"exit_code: {exit_code}",
-        ]
-        if note:
-            lines.append(f"note: {note}")
-        lines.extend(
-            [
-                "",
-                "--- STDOUT ---",
-                stdout or "",
-                "",
-                "--- STDERR ---",
-                stderr or "",
-                "",
-            ]
-        )
-        path.write_text("\n".join(lines), encoding="utf-8")
+    def _prune_if_needed(self) -> None:
+        now_mono = time.monotonic()
+        if now_mono - self._last_prune_ts < self.config.prune_interval:
+            return
+        self._last_prune_ts = now_mono
+        try:
+            res = db.prune_tasks(
+                keep_days=self.config.retention_days,
+                keep_min=self.config.retention_min,
+                bus_dir=self.config.bus_dir,
+            )
+            if res["deleted_tasks"] > 0:
+                logger.info(
+                    "Auto-pruned %d old task(s) and %d log file(s) (%d bytes).",
+                    res["deleted_tasks"],
+                    res["deleted_logs"],
+                    res["freed_bytes"],
+                )
+        except Exception as exc:
+            logger.debug("Auto-prune skipped/failed: %s", exc)
+
+    def _open_log_file(self, log_path: str, task: dict[str, Any], cmd: list[str]) -> IO[str] | None:
+        try:
+            path = Path(log_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fh = path.open("w", encoding="utf-8", buffering=1)
+            fh.write(
+                "\n".join(
+                    [
+                        f"=== agy-bus task: {task['id']} ===",
+                        f"started_at: {db.utc_now_iso()}",
+                        f"cwd: {task['cwd']}",
+                        f"mode: {task['mode']} | use_sandbox: {task['use_sandbox']} | conversation_id: {task.get('conversation_id')}",
+                        f"command: {cmd!r}",
+                        "",
+                        "--- STREAM OUTPUT ---",
+                        "",
+                    ]
+                )
+            )
+            fh.flush()
+            return fh
+        except OSError as exc:
+            logger.error("Failed opening log file for %s: %s", task["id"], exc)
+            return None
 
     def execute_task(self, task: dict[str, Any]) -> None:
-        """Execute a single claimed task and update SQLite on completion."""
+        """Execute a single claimed task with real-time log streaming and cancellation support."""
         task_id = task["id"]
         cwd = task["cwd"]
         canonical_cwd = db.canonicalize_cwd(cwd)
@@ -429,10 +583,23 @@ class AgyBusWorker:
         exit_code: int | None = None
         summary = ""
         conv_id: str | None = None
-        stdout = ""
-        stderr = ""
+        git_diff_stat: str | None = None
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
         note: str | None = None
         cmd: list[str] = []
+        log_fh: IO[str] | None = None
+        log_lock = threading.Lock()
+
+        def _append_log(line: str) -> None:
+            if log_fh is None:
+                return
+            with log_lock:
+                try:
+                    log_fh.write(line)
+                    log_fh.flush()
+                except OSError:
+                    pass
 
         try:
             cmd = build_agy_command(
@@ -440,50 +607,135 @@ class AgyBusWorker:
                 self.config.agy_bin,
                 allow_skip_permissions=self.config.allow_skip_permissions,
             )
+            log_fh = self._open_log_file(log_path, task, cmd)
+
             if not Path(cwd).is_dir():
                 note = f"Working directory does not exist: {cwd}"
                 summary = truncate_summary(note)
                 exit_code = -2
+            elif db.is_cancel_requested(task_id, bus_dir=self.config.bus_dir):
+                status = "cancelled"
+                exit_code = -15
+                note = "Task cancelled by user before process launch."
+                summary = truncate_summary(note)
             else:
-                proc = subprocess.run(
+                popen_kwargs: dict[str, Any] = {}
+                if sys.platform == "win32":
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                else:
+                    popen_kwargs["start_new_session"] = True
+
+                proc = subprocess.Popen(
                     cmd,
                     cwd=cwd,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=effective_timeout,
-                    check=False,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    **popen_kwargs,
                 )
-                stdout = proc.stdout or ""
-                stderr = proc.stderr or ""
-                exit_code = proc.returncode
-                conv_id, parsed_summary = parse_agy_output(stdout, stderr)
-                if exit_code == 0:
-                    status = "done"
-                    summary = parsed_summary
-                else:
+                db.set_task_pid(task_id, proc.pid, bus_dir=self.config.bus_dir)
+
+                def _pump(pipe: IO[str] | None, target: list[str], prefix: str) -> None:
+                    if pipe is None:
+                        return
+                    try:
+                        for line in pipe:
+                            target.append(line)
+                            _append_log(f"{prefix}{line}" if prefix else line)
+                    finally:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+
+                t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks, ""), daemon=True)
+                t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks, "[stderr] "), daemon=True)
+                t_out.start()
+                t_err.start()
+
+                start_mono = time.monotonic()
+                cancelled_by_user = False
+                timed_out = False
+
+                while proc.poll() is None:
+                    if db.is_cancel_requested(task_id, bus_dir=self.config.bus_dir):
+                        cancelled_by_user = True
+                        _terminate_process_tree(proc)
+                        break
+                    if time.monotonic() - start_mono >= effective_timeout:
+                        timed_out = True
+                        _terminate_process_tree(proc)
+                        break
+                    time.sleep(0.2)
+
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_tree(proc, grace_seconds=0.5)
+                    proc.wait(timeout=2)
+
+                t_out.join(timeout=5)
+                t_err.join(timeout=5)
+
+                stdout = "".join(stdout_chunks)
+                stderr = "".join(stderr_chunks)
+
+                if cancelled_by_user:
+                    status = "cancelled"
+                    exit_code = proc.returncode if proc.returncode is not None else -15
+                    note = "Task cancelled by user while running."
+                    conv_id, partial = parse_agy_output(stdout, stderr)
+                    summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                elif timed_out:
                     status = "failed"
-                    prefix = f"agy exited with code {exit_code}."
-                    summary = truncate_summary(f"{prefix}\n{parsed_summary}" if parsed_summary else prefix)
+                    exit_code = 124
+                    note = f"Task timed out after {effective_timeout}s."
+                    conv_id, partial = parse_agy_output(stdout, stderr)
+                    summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                else:
+                    exit_code = proc.returncode
+                    conv_id, parsed_summary = parse_agy_output(stdout, stderr)
+                    if exit_code == 0:
+                        status = "done"
+                        summary = parsed_summary
+                        if task.get("mode") != "plan":
+                            git_diff_stat = collect_git_diff_stat(cwd)
+                    else:
+                        status = "failed"
+                        prefix = f"agy exited with code {exit_code}."
+                        summary = truncate_summary(f"{prefix}\n{parsed_summary}" if parsed_summary else prefix)
         except PermissionError as exc:
             exit_code = -3
             note = str(exc)
             summary = truncate_summary(note)
-        except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
-            stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
-            exit_code = 124
-            note = f"Task timed out after {effective_timeout}s."
-            _, partial = parse_agy_output(stdout, stderr)
-            summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
         except Exception as exc:
             exit_code = -1
             note = f"Failed to launch agy: {exc}"
             summary = truncate_summary(note)
         finally:
-            try:
-                self._write_log(log_path, task, cmd, stdout, stderr, exit_code, note)
-            except OSError as log_exc:
-                logger.error("Failed writing log for %s: %s", task_id, log_exc)
+            if log_fh is None:
+                log_fh = self._open_log_file(log_path, task, cmd)
+            if log_fh is not None:
+                footer_lines = [
+                    "",
+                    "--- RESULT ---",
+                    f"finished_at: {db.utc_now_iso()}",
+                    f"status: {status}",
+                    f"exit_code: {exit_code}",
+                ]
+                if note:
+                    footer_lines.append(f"note: {note}")
+                if git_diff_stat:
+                    footer_lines.extend(["", "--- GIT DIFF STAT ---", git_diff_stat])
+                footer_lines.append("")
+                _append_log("\n".join(footer_lines))
+                try:
+                    log_fh.close()
+                except OSError:
+                    pass
 
             db.complete_task(
                 task_id=task_id,
@@ -491,6 +743,7 @@ class AgyBusWorker:
                 exit_code=exit_code,
                 summary=summary,
                 conversation_id=conv_id,
+                git_diff_stat=git_diff_stat,
                 bus_dir=self.config.bus_dir,
             )
 
@@ -546,6 +799,7 @@ class AgyBusWorker:
             logger.warning("Recovered %d stale 'running' task(s) as 'failed'.", recovered)
 
         self._refresh_capabilities_if_needed(force=True)
+        self._prune_if_needed()
 
         logger.info(
             "Worker started (bus_dir=%s, agy_bin=%s, max_workers=%d, poll=%.2fs, timeout=%ds, notify=%s, allow_skip_permissions=%s)",
@@ -561,6 +815,7 @@ class AgyBusWorker:
         with ThreadPoolExecutor(max_workers=self.config.max_workers, thread_name_prefix="agy-worker") as executor:
             while not self._shutdown.is_set():
                 self._refresh_capabilities_if_needed(force=False)
+                self._prune_if_needed()
                 try:
                     dispatched = self._poll_and_dispatch(executor)
                 except Exception as exc:

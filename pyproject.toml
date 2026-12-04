@@ -1,6 +1,6 @@
 [project]
 name = "agy-bus"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local task bus (MCP Server + background Worker) bridging Gemini Desktop and agy CLI"
 readme = "README.md"
 license = { text = "MIT" }
