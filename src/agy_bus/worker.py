@@ -177,9 +177,10 @@ def parse_agy_output(stdout: str, stderr: str) -> tuple[str | None, str]:
                 conv_id = _extract_conversation_id(parsed)
                 summary_text = _extract_summary_text(parsed) or json.dumps(parsed, ensure_ascii=False)
         except json.JSONDecodeError:
-            # 2. Try NDJSON: scan lines, keep last valid JSON dict for summary
-            #    and capture conversation_id from the latest object that has one.
+            # 2. Try NDJSON (stream-json): scan lines, capture the latest conversation_id
+            #    and latest non-empty text/result so trailing stats/done events don't mask summary.
             last_obj: dict[str, Any] | None = None
+            last_text: str | None = None
             for line in stripped.splitlines():
                 line_s = line.strip()
                 if not line_s or not line_s.startswith("{"):
@@ -193,8 +194,13 @@ def parse_agy_output(stdout: str, stderr: str) -> tuple[str | None, str]:
                     found_id = _extract_conversation_id(obj)
                     if found_id:
                         conv_id = found_id
-            if last_obj is not None:
-                summary_text = _extract_summary_text(last_obj) or json.dumps(last_obj, ensure_ascii=False)
+                    found_text = _extract_summary_text(obj)
+                    if found_text:
+                        last_text = found_text
+            if last_text:
+                summary_text = last_text
+            elif last_obj is not None:
+                summary_text = json.dumps(last_obj, ensure_ascii=False)
 
     # 3. Plain-text fallback
     if not summary_text:
@@ -281,7 +287,7 @@ def build_agy_command(
         "-p",
         task["prompt"],
         "--output-format",
-        "json",
+        "stream-json",
         "--mode",
         task["mode"],
     ]

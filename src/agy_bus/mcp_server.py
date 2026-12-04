@@ -46,8 +46,8 @@ Operating rules:
 PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
     "quick": {"mode": "accept-edits", "effort": "low", "timeout_seconds": 180},
     "plan": {"mode": "plan", "effort": "high"},
-    "code": {"mode": "auto"},
-    "deep": {"mode": "auto", "effort": "high", "timeout_seconds": 1800},
+    "code": {"mode": "accept-edits"},
+    "deep": {"mode": "accept-edits", "effort": "high", "timeout_seconds": 1800},
 }
 
 MODEL_TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")

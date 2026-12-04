@@ -463,7 +463,7 @@ def test_git_diff_stat_preset_and_structured_capabilities(
         cwd=str(repo),
         preset="code",
     )
-    assert enq_edit["mode"] == "auto"
+    assert enq_edit["mode"] == "accept-edits"
 
     worker = AgyBusWorker(
         WorkerConfig(
@@ -767,3 +767,20 @@ def test_init_db_idempotent_cache_and_reinit_on_delete(
     db.enqueue_task(prompt="after recreate", cwd=str(repo), bus_dir=bus_dir)
     assert calls == 2
     assert len(db.list_tasks(limit=5, bus_dir=bus_dir)) == 1
+
+
+def test_stream_json_command_and_trailing_metadata_event() -> None:
+    """Verify worker requests stream-json and ignores trailing stats-only NDJSON events."""
+    from agy_bus.worker import build_agy_command
+
+    cmd = build_agy_command({"prompt": "hi", "mode": "plan", "use_sandbox": True}, "agy")
+    assert "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "stream-json"
+
+    ndjson = "\n".join([
+        json.dumps({"type": "init", "conversation_id": "conv-stream-42"}),
+        json.dumps({"type": "message", "text": "Real assistant summary"}),
+        json.dumps({"type": "done", "stats": {"tokens": 123}}),
+    ])
+    conv_id, summary = parse_agy_output(ndjson, "")
+    assert conv_id == "conv-stream-42"
+    assert summary == "Real assistant summary"
