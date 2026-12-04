@@ -32,13 +32,19 @@ SERVER_INSTRUCTIONS = """\
 agy-bus bridges this client with the local `agy` CLI through an asynchronous SQLite task queue.
 Operating rules:
 1. Call `get_agy_capabilities` first if you need to check Worker liveness, structured `models`/`agents`, or remaining `usage` quota.
+   - Do NOT dispatch trivial work to agy: directory listings, reading a README, or short Q&A. Handle those yourself in this Gemini Task chat to save agy tokens.
+   - If `quota_low` is true or `quota_warnings` is non-empty, delay non-essential agy work or switch to a Gemini model with remaining quota.
    - Note: if a chosen `model` ID already encodes a tier suffix (e.g. `gemini-4-hydrogen-high`), leave `effort` empty.
 2. Enqueue self-contained prompts (goal, scope, constraints, verification command) via `enqueue_task`.
    - You can pass `preset` ('quick', 'plan', 'code', 'deep') for sensible defaults; explicit `mode`/`effort`/`timeout_seconds` override the preset.
+   - `preset="code"` and `preset="deep"` default to `mode="accept-edits"` (not `auto`).
+   - When `model` is omitted, a Gemini model is selected from the Worker capabilities cache so third-party (Claude/GPT) quota is not used by default.
+   - Do not set `disable_slash_commands=True` merely because the prompt contains `/` paths — that flag disables agy plan mode.
    - Tasks in different `cwd`s run in parallel; tasks in the same `cwd` serialize automatically.
    - For risky refactors, start with `preset="plan"` (or `mode="plan"`), then resume the returned `conversation_id` with `mode="accept-edits"` or `"auto"`.
 3. Poll with `get_task_status(task_id, wait_seconds=12)` — waiting is async and non-blocking across parallel calls (capped at 15s to stay safely under client MCP timeouts).
    - Completed coding tasks in Git repos automatically include `git_diff_stat` for quick review.
+   - Finished tasks also include `token_usage` (this run) and `denied_actions` when agy reports them.
    - Logs stream in real time while `running`; keep `include_log_tail=False` unless checking live progress or debugging failures.
 4. `cancel_task(task_id)` works on both `pending` and `running` tasks (terminates the running process group cleanly).
 """
@@ -51,16 +57,23 @@ PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 MODEL_TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+QUOTA_LOW_PERCENT = 20.0
 
 
-def _configure_logging() -> None:
+def _configure_logging(*, attach_file: bool = False) -> None:
+    """Configure process logging.
+
+    The file handler is attached only from `main()` so importing this module
+    (including under pytest) cannot write the live `.agy_bus/logs/mcp_server.log`.
+    """
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
-    try:
-        logs_dir = db.get_logs_dir()
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        handlers.append(logging.FileHandler(logs_dir / "mcp_server.log", encoding="utf-8"))
-    except OSError:
-        pass
+    if attach_file:
+        try:
+            logs_dir = db.get_logs_dir()
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            handlers.append(logging.FileHandler(logs_dir / "mcp_server.log", encoding="utf-8"))
+        except OSError:
+            pass
     logging.basicConfig(
         level=logging.INFO,
         handlers=handlers,
@@ -69,13 +82,77 @@ def _configure_logging() -> None:
     )
 
 
-_configure_logging()
+# Stderr only at import time — never touch the live log file here.
+_configure_logging(attach_file=False)
 logger = logging.getLogger("agy_bus.mcp_server")
 
 mcp = FastMCP("agy-bus", instructions=SERVER_INSTRUCTIONS)
 
 PROMPT_PREVIEW_CHARS = 120
 WORKER_HEARTBEAT_STALE_SECONDS = 90.0
+
+
+def _parse_usage_remaining_percent(raw: Any) -> float | None:
+    """Parse a usage `remaining` field such as '26%' into a float percentage."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text.endswith("%"):
+        text = text[:-1].strip()
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _quota_warnings(usage: list[Any] | None) -> list[str]:
+    """Return human-readable warnings for quota rows at or below QUOTA_LOW_PERCENT."""
+    warnings: list[str] = []
+    for row in usage or []:
+        if not isinstance(row, dict):
+            continue
+        remaining = row.get("remaining")
+        pct = _parse_usage_remaining_percent(remaining)
+        if pct is None or pct > QUOTA_LOW_PERCENT:
+            continue
+        group = row.get("group") or "unknown group"
+        metric = row.get("metric") or "quota"
+        reset_at = row.get("reset_at")
+        reset_note = f" Resets at {reset_at}." if reset_at else ""
+        warnings.append(
+            f"{group} {metric} is low ({remaining}). "
+            f"Delay non-essential agy tasks or stay on Gemini models.{reset_note}"
+        )
+    return warnings
+
+
+def _select_default_gemini_model(caps: dict[str, Any] | None = None) -> str | None:
+    """Pick a Gemini model ID from the Worker capabilities cache, or None if unavailable."""
+    if caps is None:
+        caps = db.read_capabilities()
+    if not caps:
+        return None
+    models = caps.get("models")
+    if not isinstance(models, list) or not models:
+        models = worker_mod.parse_models_output(caps.get("models_raw"))
+    gemini_ids: list[str] = []
+    for item in models or []:
+        model_id = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(model_id, str):
+            continue
+        lowered = model_id.strip().lower()
+        if not lowered.startswith("gemini-"):
+            continue
+        if "orchestrator" in lowered:
+            continue
+        gemini_ids.append(model_id.strip())
+    if not gemini_ids:
+        return None
+    for suffix in ("-medium", "-low", "-high"):
+        for model_id in gemini_ids:
+            if model_id.lower().endswith(suffix):
+                return model_id
+    return gemini_ids[0]
 
 
 def _read_log_tail(log_path: str, tail_lines: int) -> str:
@@ -165,7 +242,7 @@ def enqueue_task(
     ] = "",
     conversation_id: Annotated[str, Field(description="Optional existing conversation ID to resume via --conversation.")] = "",
     continue_latest: Annotated[bool, Field(description="Continue the most recent conversation in cwd via --continue (mutually exclusive with conversation_id).")] = False,
-    model: Annotated[str, Field(description="Optional model ID for --model (call get_agy_capabilities for structured models list).")] = "",
+    model: Annotated[str, Field(description="Optional model ID for --model (call get_agy_capabilities for structured models list). When omitted, a Gemini model is selected from the Worker capabilities cache.")] = "",
     effort: Annotated[
         Literal["", "low", "medium", "high", "xhigh", "max"],
         Field(description="Optional reasoning effort tier for --effort (omit if model ID already includes a tier suffix like -high)."),
@@ -175,7 +252,7 @@ def enqueue_task(
     timeout_seconds: Annotated[int, Field(description="Optional per-task timeout in seconds (0 uses preset or Worker default).")] = 0,
     use_sandbox: Annotated[bool, Field(description="[Advanced] Enable agy --sandbox terminal isolation (default True).")] = True,
     json_schema: Annotated[str, Field(description="[Advanced] Inline JSON Schema object or file path for --json-schema structured output.")] = "",
-    disable_slash_commands: Annotated[bool, Field(description="[Advanced] Pass --disable-slash-commands to prevent slash/skill expansion in print mode.")] = False,
+    disable_slash_commands: Annotated[bool, Field(description="[Advanced] Pass --disable-slash-commands to prevent slash/skill expansion in print mode. Ignored when mode is 'plan', because agy implements plan mode via slash-command expansion.")] = False,
     settings: Annotated[str, Field(description="[Advanced] Ephemeral session-only settings JSON object or file path for --settings.")] = "",
     project: Annotated[str, Field(description="[Advanced] Antigravity project ID or name for --project.")] = "",
     remote_agent: Annotated[bool, Field(description="[Advanced] Pass --remote-agent to run the conversation on remote agents.")] = False,
@@ -184,12 +261,13 @@ def enqueue_task(
     """将一条编码或执行任务入队，由后台 Worker 异步调用本地 agy CLI 执行。
     Enqueue a task into the local agy-bus SQLite queue for asynchronous execution by the background Worker.
     """
+    effective_model = model.strip() if model and model.strip() else (_select_default_gemini_model() or "")
     effective_mode, effective_effort, effective_timeout = _resolve_preset(
         preset=preset,
         mode=mode,
         effort=effort,
         timeout_seconds=timeout_seconds,
-        model=model,
+        model=effective_model,
     )
     result = db.enqueue_task(
         prompt=prompt,
@@ -198,7 +276,7 @@ def enqueue_task(
         use_sandbox=use_sandbox,
         conversation_id=conversation_id or None,
         continue_latest=continue_latest,
-        model=model or None,
+        model=effective_model or None,
         effort=effective_effort or None,
         agent=agent or None,
         add_dirs=add_dirs or None,
@@ -216,7 +294,7 @@ def enqueue_task(
         result["cwd"],
         preset or "none",
         effective_mode,
-        model or "default",
+        effective_model or "default",
     )
     return {
         "task_id": result["task_id"],
@@ -277,6 +355,8 @@ async def get_task_status(
         "cancel_requested": task.get("cancel_requested", False),
         "summary": task["summary"],
         "git_diff_stat": task.get("git_diff_stat"),
+        "token_usage": task.get("token_usage"),
+        "denied_actions": task.get("denied_actions") or [],
         "conversation_id": task["conversation_id"],
         "log_path": task["log_path"],
         "cwd": task["cwd"],
@@ -395,11 +475,14 @@ def get_agy_capabilities() -> dict[str, Any]:
     if "usage" not in enriched:
         enriched["usage"] = worker_mod.parse_usage_output(enriched.get("usage_raw"))
 
+    quota_warnings = _quota_warnings(enriched.get("usage"))
     return {
+        **enriched,
         "worker_alive": worker_alive,
         "heartbeat_age_seconds": age_sec,
         "bus_dir": str(db.get_bus_dir()),
-        **enriched,
+        "quota_low": bool(quota_warnings),
+        "quota_warnings": quota_warnings,
     }
 
 
@@ -413,6 +496,7 @@ def main() -> None:
     """Entry point for stdio MCP server."""
     import os
 
+    _configure_logging(attach_file=True)
     logger.info("Starting agy-bus-mcp (pid=%s, bus_dir=%s)", os.getpid(), db.get_bus_dir())
     try:
         db.init_db()

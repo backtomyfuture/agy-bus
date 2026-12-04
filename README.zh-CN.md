@@ -109,10 +109,10 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 | 类型 | 名称 | 说明 |
 | :--- | :--- | :--- |
 | Tool | `enqueue_task(...)` | 支持 `preset`（`quick` / `plan` / `code` / `deep`）与完整 `agy` CLI 参数，毫秒级入队并返回 `task_id` 与 `log_path` |
-| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 异步非阻塞等待（`0..20s`），返回 `status`、`elapsed_seconds`、`exit_code`、`summary`、`git_diff_stat`、`conversation_id` 与实时流式 `log_tail` |
+| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 异步非阻塞等待（`0..15s`），返回 `status`、`elapsed_seconds`、`exit_code`、`summary`、`git_diff_stat`、`token_usage`、`denied_actions`、`conversation_id` 与实时流式 `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | 列出最近任务（`1..200`）、耗时与 prompt 预览；支持按状态过滤 |
 | Tool | `cancel_task(task_id)` | 取消 `pending` 任务，或优雅终止正在 `running` 的任务进程树 |
-| Tool | `get_agy_capabilities()` | 返回 Worker 心跳存活状态及结构化 `models`、`agents`、`usage` 配额缓存 |
+| Tool | `get_agy_capabilities()` | 返回 Worker 心跳存活状态、结构化 `models` / `agents` / `usage` 配额缓存，以及额度偏低时的 `quota_low` / `quota_warnings` |
 | Resource | `agy://capabilities` | 只读 JSON 资源，返回与 `get_agy_capabilities()` 相同的 Worker 存活状态与 `agy` 能力缓存 |
 
 ### `enqueue_task` → `agy` CLI 参数完整映射（全部 17 项）
@@ -125,17 +125,19 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 | 4 | `use_sandbox` | `--sandbox` | `True` | 为 `True` 时附加 `--sandbox` 终端限制 |
 | 5 | `conversation_id` | `--conversation <id>` | `""` | 传入既有会话 ID 续接上下文 |
 | 6 | `continue_latest` | `--continue` | `False` | 续接 `cwd` 下最近一次会话（与 `conversation_id` 互斥） |
-| 7 | `model` | `--model <name>` | `""` | 指定模型名称（建议先通过 `get_agy_capabilities` 查询可用列表） |
+| 7 | `model` | `--model <name>` | `""`（默认从 Worker 能力缓存中选择 Gemini 模型） | 指定模型名称（建议先通过 `get_agy_capabilities` 查询可用列表）。未指定时，agy-bus 会选择 Gemini 模型，避免默认占用第三方 Claude/GPT 额度。 |
 | 8 | `effort` | `--effort <tier>` | `""`（`low` \| `medium` \| `high` \| `xhigh` \| `max`） | 指定推理强度 |
 | 9 | `agent` | `--agent <name>` | `""` | 指定 `agy` Agent 名称 |
 | 10 | `add_dirs` | `--add-dir <dir>` | `[]` | 附加到工作区的额外目录列表（自动展开为可重复 `--add-dir`） |
 | 11 | `json_schema` | `--json-schema <schema>` | `""` | 内联 JSON Schema 字符串或路径，用于要求结构化 JSON 输出 |
 | 12 | `timeout_seconds` | `--print-timeout <N>s` | `0`（默认沿用 `AGY_TASK_TIMEOUT`） | 单任务超时时间（秒），同时控制子进程超时 |
-| 13 | `disable_slash_commands` | `--disable-slash-commands` | `False` | 禁止在 print 模式下展开 `/` 斜杠命令或 Skill |
+| 13 | `disable_slash_commands` | `--disable-slash-commands` | `False` | 禁止在 print 模式下展开 `/` 斜杠命令或 Skill。**当 `mode` 为 `plan` 时会被忽略**（agy 的 plan 模式依赖斜杠命令展开）。不要仅仅因为 prompt 里包含 `/` 路径就打开此开关。 |
 | 14 | `settings` | `--settings <json_or_path>` | `""` | 仅本次会话生效的临时配置 JSON 对象或文件路径 |
 | 15 | `project` | `--project <id_or_name>` | `""` | 指定 Antigravity Project ID 或名称 |
 | 16 | `remote_agent` | `--remote-agent` | `False` | 在远端 Agent 上运行会话 |
 | 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | 需 Worker 显式设置 `AGY_ALLOW_SKIP_PERMISSIONS=1` 才允许使用（否则安全拒绝） |
+
+> **什么时候不要把任务交给 `agy-bus`：** 列目录、阅读 README、简短问答应由 Gemini 桌面客户端的 Task 对话直接完成，不要派给 `agy`（这类轻量任务也可能消耗数万 agy token）。`preset="code"` 与 `preset="deep"` 的默认 `mode` 是 `"accept-edits"`（不是 `"auto"`）。若 `get_agy_capabilities()` 返回 `quota_low`，应暂缓非必要的 agy 任务。
 
 ## CLI 诊断工具与环境变量
 

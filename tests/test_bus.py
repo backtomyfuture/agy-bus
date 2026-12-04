@@ -15,13 +15,17 @@ from pathlib import Path
 import pytest
 
 from agy_bus import cli, db, mcp_server
+from agy_bus import __version__ as package_version
 from agy_bus.worker import (
     MAX_SUMMARY_CHARS,
     AgyBusWorker,
     WorkerConfig,
+    build_agy_command,
+    format_stream_line,
     parse_agents_output,
     parse_agy_output,
     parse_models_output,
+    parse_run_stats,
     parse_usage_output,
 )
 
@@ -121,6 +125,24 @@ elif fmt == "long":
     print(json.dumps({"conversation_id": "conv-long-003", "result": "A" * 3000}), flush=True)
 elif fmt == "stderr_fail":
     print("fatal mock error on stderr", file=sys.stderr, flush=True)
+elif fmt == "stream_stats":
+    print(json.dumps({"event": "init", "conversation_id": "conv-stats-1"}), flush=True)
+    print(json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "state": "DONE",
+            "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 3, "total_tokens": 18},
+        },
+    }), flush=True)
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "status": "SUCCESS",
+            "text": "Stats summary",
+            "usage": {"input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 20, "total_tokens": 170},
+            "denied_actions": [{"action": "Write"}],
+        },
+    }), flush=True)
 
 sys.exit(exit_code)
 """
@@ -784,3 +806,224 @@ def test_stream_json_command_and_trailing_metadata_event() -> None:
     conv_id, summary = parse_agy_output(ndjson, "")
     assert conv_id == "conv-stream-42"
     assert summary == "Real assistant summary"
+
+
+def test_plan_mode_skips_disable_slash_commands() -> None:
+    """agy implements plan mode via slash expansion; the flag must not be sent in plan mode."""
+    plan_cmd = build_agy_command(
+        {"prompt": "review /src/app.py", "mode": "plan", "use_sandbox": True, "disable_slash_commands": True},
+        "agy",
+    )
+    assert "--mode" in plan_cmd and "plan" in plan_cmd
+    assert "--disable-slash-commands" not in plan_cmd
+
+    edit_cmd = build_agy_command(
+        {
+            "prompt": "review /src/app.py",
+            "mode": "accept-edits",
+            "use_sandbox": True,
+            "disable_slash_commands": True,
+        },
+        "agy",
+    )
+    assert "--disable-slash-commands" in edit_cmd
+
+
+def test_parse_run_stats_prefers_step_usage_over_cumulative_result() -> None:
+    stdout = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "conv-stats-1"}),
+        json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "state": "DONE",
+                "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 3, "total_tokens": 18},
+            },
+        }),
+        json.dumps({
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "text": "Stats summary",
+                "usage": {"input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 20, "total_tokens": 170},
+                "denied_actions": [{"action": "Write"}, {"action": "Write"}],
+            },
+        }),
+    ])
+    usage, denied = parse_run_stats(stdout)
+    assert usage == {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 3, "total_tokens": 18}
+    assert denied == ["Write", "Write"]
+    rendered = format_stream_line(stdout.splitlines()[-1])
+    assert "denied_actions=Write" in rendered
+
+
+def test_token_usage_and_denied_actions_in_task_status(
+    tmp_path: Path,
+    mock_agy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus_dir = tmp_path / "bus_stats"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+
+    enq = mcp_server.enqueue_task(prompt="fmt=stream_stats", cwd=str(repo), preset="code")
+    assert enq["mode"] == "accept-edits"
+
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            agy_bin=str(mock_agy),
+            poll_interval=0.05,
+            max_workers=1,
+            task_timeout=10,
+            notify=False,
+        )
+    )
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        res = _wait_for_statuses(bus_dir, [enq["task_id"]], {"done", "failed"})
+        final = res[enq["task_id"]]
+        assert final["status"] == "done"
+        assert final["token_usage"] == {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_tokens": 3,
+            "total_tokens": 18,
+        }
+        assert final["denied_actions"] == ["Write"]
+        assert "WARNING" in (final["summary"] or "")
+        assert "Write" in (final["summary"] or "")
+
+        st = asyncio.run(mcp_server.get_task_status(enq["task_id"]))
+        assert st["token_usage"] == final["token_usage"]
+        assert st["denied_actions"] == ["Write"]
+    finally:
+        worker.stop()
+        thread.join(timeout=5)
+
+
+def test_migrate_existing_db_adds_token_usage_columns(tmp_path: Path) -> None:
+    """Opening a pre-existing bus.db without the new columns must migrate safely."""
+    import sqlite3
+
+    bus_dir = tmp_path / "bus_legacy"
+    bus_dir.mkdir()
+    (bus_dir / "logs").mkdir()
+    db_path = bus_dir / "bus.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                prompt TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'accept-edits',
+                use_sandbox INTEGER NOT NULL DEFAULT 1,
+                conversation_id TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                exit_code INTEGER,
+                summary TEXT,
+                log_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    enq = db.enqueue_task(prompt="legacy migrate", cwd=str(repo), bus_dir=bus_dir)
+    db.complete_task(
+        enq["task_id"],
+        "done",
+        0,
+        "ok",
+        token_usage={"input_tokens": 1, "output_tokens": 2, "cache_read_tokens": 0, "total_tokens": 3},
+        denied_actions=["Shell"],
+        bus_dir=bus_dir,
+    )
+    got = db.get_task(enq["task_id"], bus_dir=bus_dir)
+    assert got is not None
+    assert got["token_usage"]["total_tokens"] == 3
+    assert got["denied_actions"] == ["Shell"]
+
+
+def test_default_gemini_model_and_quota_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus_dir = tmp_path / "bus_caps"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    db.init_db(bus_dir)
+    db.write_capabilities(
+        {
+            "heartbeat_at": db.utc_now_iso(),
+            "models": [
+                {"id": "claude-opus", "label": "Claude"},
+                {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator"},
+                {"id": "gemini-4-hydrogen-high", "label": "Hydrogen High"},
+                {"id": "gemini-4-hydrogen-medium", "label": "Hydrogen Medium"},
+            ],
+            "usage": [
+                {"group": "Gemini Models", "metric": "Weekly Limit Remaining", "remaining": "18%", "reset_at": "2026-12-08T11:14:52Z"},
+                {"group": "Gemini Models", "metric": "Five Hour Limit Remaining", "remaining": "98%"},
+            ],
+        },
+        bus_dir=bus_dir,
+    )
+
+    assert mcp_server._select_default_gemini_model() == "gemini-4-hydrogen-medium"
+    enq = mcp_server.enqueue_task(prompt="hello", cwd=str(repo))
+    assert enq["model"] == "gemini-4-hydrogen-medium"
+
+    explicit = mcp_server.enqueue_task(prompt="hello", cwd=str(repo), model="gemini-4-hydrogen-high")
+    assert explicit["model"] == "gemini-4-hydrogen-high"
+    assert explicit["effort"] is None  # tier suffix still suppresses preset effort
+
+    caps = mcp_server.get_agy_capabilities()
+    assert caps["quota_low"] is True
+    assert any("18%" in w for w in caps["quota_warnings"])
+    assert all("98%" not in w for w in caps["quota_warnings"])
+
+
+def test_importing_mcp_server_does_not_write_live_log(tmp_path: Path) -> None:
+    bus_dir = tmp_path / "bus_import_log"
+    env = os.environ.copy()
+    env["AGY_BUS_DIR"] = str(bus_dir)
+    proc = subprocess.run(
+        [sys.executable, "-c", "from agy_bus import mcp_server"],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+    assert not (bus_dir / "logs" / "mcp_server.log").exists()
+
+    mcp_server._configure_logging(attach_file=False)
+    assert not (bus_dir / "logs" / "mcp_server.log").exists()
+    # Point get_logs_dir at this tmp bus via env already set for this process? The current
+    # process may have a different AGY_BUS_DIR. Configure via a child that calls main's hook.
+    monkey_env = env.copy()
+    script = (
+        "from agy_bus import mcp_server; "
+        "mcp_server._configure_logging(attach_file=True)"
+    )
+    subprocess.run([sys.executable, "-c", script], env=monkey_env, check=True)
+    assert (bus_dir / "logs" / "mcp_server.log").is_file()
+
+
+def test_version_matches_pyproject() -> None:
+    import tomllib
+
+    root = Path(__file__).resolve().parents[1]
+    data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert package_version == data["project"]["version"]
+    assert package_version == "0.3.0"

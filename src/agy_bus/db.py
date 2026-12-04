@@ -142,6 +142,8 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("pid", "INTEGER"),
         ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
         ("git_diff_stat", "TEXT"),
+        ("token_usage", "TEXT"),
+        ("denied_actions", "TEXT"),
     )
     for col, col_type in migrations:
         if col not in existing:
@@ -195,6 +197,8 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                     pid INTEGER,
                     cancel_requested INTEGER NOT NULL DEFAULT 0,
                     git_diff_stat TEXT,
+                    token_usage TEXT,
+                    denied_actions TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -229,7 +233,23 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
             data["add_dirs"] = []
     else:
         data["add_dirs"] = []
+    data["token_usage"] = _parse_json_column(data.get("token_usage"), default=None)
+    data["denied_actions"] = _parse_json_column(data.get("denied_actions"), default=[])
+    if data["denied_actions"] is None:
+        data["denied_actions"] = []
     return data
+
+
+def _parse_json_column(raw: Any, default: Any) -> Any:
+    """Decode a JSON text column, returning default when empty or invalid."""
+    if raw is None or raw == "":
+        return default
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return default
 
 
 def _validate_inline_json_or_path(value: str | None, field_name: str) -> str | None:
@@ -486,11 +506,16 @@ def complete_task(
     summary: str,
     conversation_id: str | None = None,
     git_diff_stat: str | None = None,
+    token_usage: dict[str, Any] | None = None,
+    denied_actions: list[str] | None = None,
     bus_dir: str | Path | None = None,
 ) -> None:
     """Mark a running task as done, failed, or cancelled and persist summary/diff metadata."""
     if status not in ("done", "failed", "cancelled"):
         raise ValueError(f"Terminal status must be 'done', 'failed', or 'cancelled', got: {status!r}")
+
+    usage_json = json.dumps(token_usage, ensure_ascii=False) if token_usage else None
+    denied_json = json.dumps(denied_actions, ensure_ascii=False) if denied_actions else None
 
     now = utc_now_iso()
     with _db_conn(bus_dir) as conn:
@@ -504,11 +529,13 @@ def complete_task(
                     summary = ?,
                     conversation_id = COALESCE(?, conversation_id),
                     git_diff_stat = COALESCE(?, git_diff_stat),
+                    token_usage = COALESCE(?, token_usage),
+                    denied_actions = COALESCE(?, denied_actions),
                     pid = NULL,
                     updated_at = ?
                 WHERE id = ?;
                 """,
-                (status, exit_code, summary, conversation_id, git_diff_stat, now, task_id),
+                (status, exit_code, summary, conversation_id, git_diff_stat, usage_json, denied_json, now, task_id),
             )
             conn.execute("COMMIT;")
         except Exception:
