@@ -50,6 +50,16 @@
 
 ## Quick Start
 
+### Let Gemini Desktop App Install It (Recommended)
+
+Paste this prompt into **Gemini Desktop App (Task Mode)**—it will follow [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) to guide host installation, auto-import the Skill, configure Local MCP, and run end-to-end verification:
+
+```text
+Please read https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/AGENT_INSTALL.md and help me install, configure, and verify agy-bus step by step.
+```
+
+---
+
 > **Zero Prerequisites**: Both installers automatically bootstrap standalone [`uv`](https://docs.astral.sh/uv/) (which provisions Python 3.11+ on demand), create `.venv`, run the offline `pytest` verification suite, register the OS background service, and copy the MCP command path to your clipboard.
 >
 > You only need [`agy` CLI](https://antigravity.google) installed and signed in on your machine.

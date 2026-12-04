@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from agy_bus import db, mcp_server
+from agy_bus import cli, db, mcp_server
 from agy_bus.worker import (
     MAX_SUMMARY_CHARS,
     AgyBusWorker,
@@ -701,3 +701,34 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
     finally:
         worker.stop()
         thread.join(timeout=5)
+
+
+def test_cli_doctor_json_output(
+    tmp_path: Path,
+    mock_agy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `agy-bus doctor --json` emits valid JSON with expected health keys."""
+    bus_dir = tmp_path / "bus_doctor"
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(cli.worker, "_default_agy_bin", lambda: str(mock_agy))
+
+    synced, _ = cli._sync_skill()
+    assert synced is True
+
+    exit_code = cli._cmd_doctor(as_json=True)
+    assert exit_code == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["agy_ok"] is True
+    assert payload["agy_version"] == "agy 1.5.23-mock"
+    assert payload["db_ok"] is True
+    assert isinstance(payload["mcp_command"], str) and "agy-bus-mcp" in payload["mcp_command"]
+    assert payload["skill_synced"] is True
