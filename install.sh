@@ -8,21 +8,14 @@ UV_INSTALL_URL="https://astral.sh/uv/install.sh"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 OS_NAME="$(uname -s)"
-case "$OS_NAME" in
-  Darwin|Linux) ;;
-  *)
-    echo "❌ Unsupported OS: $OS_NAME (use install.ps1 on Windows)" >&2
-    exit 1
-    ;;
-esac
+if [[ "$OS_NAME" != "Darwin" ]]; then
+  echo "❌ agy-bus currently supports macOS only." >&2
+  exit 1
+fi
 
 PLIST_LABEL="com.local.agy-bus.worker"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 LAUNCH_PLIST="$LAUNCH_AGENTS_DIR/$PLIST_LABEL.plist"
-
-SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-SYSTEMD_SERVICE_NAME="agy-bus-worker.service"
-SYSTEMD_UNIT="$SYSTEMD_USER_DIR/$SYSTEMD_SERVICE_NAME"
 
 usage() {
   cat <<'EOF'
@@ -32,12 +25,12 @@ Usage / 用法:
 
 Options / 选项:
   --dir <path>                 Install directory (default: $HOME/.agy-bus, or env AGY_BUS_INSTALL_DIR)
-  --no-service                 Skip installing/starting background service (LaunchAgent / systemd --user)
-  --service                    Install and start background service (enabled by default)
+  --no-service                 Skip installing/starting macOS LaunchAgent service
+  --service                    Install and start macOS LaunchAgent service (enabled by default)
   --no-skill                   Skip syncing ~/.gemini/skills/agy-bus-orchestrator/SKILL.md
   --allow-skip-permissions     Set AGY_ALLOW_SKIP_PERMISSIONS=1 in the background service environment
   --uninstall, --uninstall-service
-                               Stop and remove the background service
+                               Stop and remove the macOS LaunchAgent service
   -h, --help                   Show this help message
 EOF
 }
@@ -118,40 +111,11 @@ resolve_abs_path() {
 
 copy_to_clipboard() {
   local text="$1"
-  if [[ "$OS_NAME" == "Darwin" ]] && command -v pbcopy >/dev/null 2>&1; then
+  if command -v pbcopy >/dev/null 2>&1; then
     if printf "%s" "$text" | pbcopy 2>/dev/null; then
       echo "（已复制到剪贴板 / copied to clipboard via pbcopy）"
       return 0
     fi
-  elif [[ "$OS_NAME" == "Linux" ]]; then
-    if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-copy >/dev/null 2>&1; then
-      if printf "%s" "$text" | wl-copy 2>/dev/null; then
-        echo "（已复制到剪贴板 / copied to clipboard via wl-copy）"
-        return 0
-      fi
-    fi
-    if [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then
-      if printf "%s" "$text" | xclip -selection clipboard 2>/dev/null; then
-        echo "（已复制到剪贴板 / copied to clipboard via xclip）"
-        return 0
-      fi
-    fi
-    if [[ -n "${DISPLAY:-}" ]] && command -v xsel >/dev/null 2>&1; then
-      if printf "%s" "$text" | xsel --clipboard --input 2>/dev/null; then
-        echo "（已复制到剪贴板 / copied to clipboard via xsel）"
-        return 0
-      fi
-    fi
-    # Fallback when WAYLAND_DISPLAY/DISPLAY check isn't set but tool works
-    for clip_cmd in "wl-copy" "xclip -selection clipboard" "xsel --clipboard --input"; do
-      local bin_name="${clip_cmd%% *}"
-      if command -v "$bin_name" >/dev/null 2>&1; then
-        if printf "%s" "$text" | $clip_cmd 2>/dev/null; then
-          echo "（已复制到剪贴板 / copied to clipboard via $bin_name）"
-          return 0
-        fi
-      fi
-    done
   fi
   return 0
 }
@@ -215,27 +179,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$UNINSTALL_SERVICE" -eq 1 ]]; then
-  if [[ "$OS_NAME" == "Darwin" ]]; then
-    if [[ -f "$LAUNCH_PLIST" ]]; then
-      launchctl unload -w "$LAUNCH_PLIST" 2>/dev/null || true
-      rm -f "$LAUNCH_PLIST"
-      echo "✅ Removed macOS LaunchAgent service: $LAUNCH_PLIST"
-    else
-      echo "ℹ️  No installed LaunchAgent service found: $LAUNCH_PLIST"
-    fi
+  if [[ -f "$LAUNCH_PLIST" ]]; then
+    launchctl unload -w "$LAUNCH_PLIST" 2>/dev/null || true
+    rm -f "$LAUNCH_PLIST"
+    echo "✅ Removed macOS LaunchAgent service: $LAUNCH_PLIST"
   else
-    if command -v systemctl >/dev/null 2>&1; then
-      systemctl --user disable --now "$SYSTEMD_SERVICE_NAME" 2>/dev/null || true
-    fi
-    if [[ -f "$SYSTEMD_UNIT" ]]; then
-      rm -f "$SYSTEMD_UNIT"
-      if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user daemon-reload 2>/dev/null || true
-      fi
-      echo "✅ Removed Linux systemd user service: $SYSTEMD_UNIT"
-    else
-      echo "ℹ️  No installed systemd user service found: $SYSTEMD_UNIT"
-    fi
+    echo "ℹ️  No installed LaunchAgent service found: $LAUNCH_PLIST"
   fi
   exit 0
 fi
@@ -245,11 +194,7 @@ UV_BIN="$(bootstrap_uv)"
 AGY_BIN="$(find_bin agy || true)"
 if [[ -z "$AGY_BIN" ]]; then
   echo "⚠️  agy CLI not found in PATH. Install and sign in to agy before running tasks."
-  if [[ "$OS_NAME" == "Darwin" ]]; then
-    AGY_BIN="/opt/homebrew/bin/agy"
-  else
-    AGY_BIN="$HOME/.local/bin/agy"
-  fi
+  AGY_BIN="/opt/homebrew/bin/agy"
 fi
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
@@ -304,78 +249,26 @@ WORKER_CMD="$PROJECT_DIR/.venv/bin/agy-bus-worker"
 CLI_CMD="$PROJECT_DIR/.venv/bin/agy-bus"
 SERVICE_STATE="skipped"
 
-if [[ "$OS_NAME" == "Darwin" ]]; then
-  PLIST_TEMPLATE="$PROJECT_DIR/scripts/com.local.agy-bus.worker.plist.example"
-  PLIST_LOCAL="$PROJECT_DIR/scripts/com.local.agy-bus.worker.plist"
-  sed \
-    -e "s|__PROJECT_DIR__|$PROJECT_DIR|g" \
-    -e "s|__AGY_BIN__|$AGY_BIN|g" \
-    "$PLIST_TEMPLATE" > "$PLIST_LOCAL"
+PLIST_TEMPLATE="$PROJECT_DIR/scripts/com.local.agy-bus.worker.plist.example"
+PLIST_LOCAL="$PROJECT_DIR/scripts/com.local.agy-bus.worker.plist"
+sed \
+  -e "s|__PROJECT_DIR__|$PROJECT_DIR|g" \
+  -e "s|__AGY_BIN__|$AGY_BIN|g" \
+  "$PLIST_TEMPLATE" > "$PLIST_LOCAL"
 
-  if [[ "$ALLOW_SKIP_PERMISSIONS" -eq 1 ]]; then
-    awk '
-      /<key>AGY_NOTIFY<\/key>/ { print; getline; print; print "        <key>AGY_ALLOW_SKIP_PERMISSIONS</key>"; print "        <string>1</string>"; next }
-      { print }
-    ' "$PLIST_LOCAL" > "$PLIST_LOCAL.tmp" && mv "$PLIST_LOCAL.tmp" "$PLIST_LOCAL"
-  fi
+if [[ "$ALLOW_SKIP_PERMISSIONS" -eq 1 ]]; then
+  awk '
+    /<key>AGY_NOTIFY<\/key>/ { print; getline; print; print "        <key>AGY_ALLOW_SKIP_PERMISSIONS</key>"; print "        <string>1</string>"; next }
+    { print }
+  ' "$PLIST_LOCAL" > "$PLIST_LOCAL.tmp" && mv "$PLIST_LOCAL.tmp" "$PLIST_LOCAL"
+fi
 
-  if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
-    mkdir -p "$LAUNCH_AGENTS_DIR"
-    launchctl unload -w "$LAUNCH_PLIST" 2>/dev/null || true
-    cp "$PLIST_LOCAL" "$LAUNCH_PLIST"
-    launchctl load -w "$LAUNCH_PLIST"
-    SERVICE_STATE="active-macos"
-  fi
-else
-  if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
-    mkdir -p "$SYSTEMD_USER_DIR"
-    {
-      cat <<EOF
-[Unit]
-Description=agy-bus Background Worker
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=$PROJECT_DIR
-Environment="PATH=$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
-Environment="AGY_BUS_DIR=$PROJECT_DIR/.agy_bus"
-Environment="AGY_BIN=$AGY_BIN"
-Environment="AGY_POLL_INTERVAL=1.5"
-Environment="AGY_MAX_WORKERS=2"
-Environment="AGY_TASK_TIMEOUT=1800"
-Environment="AGY_NOTIFY=1"
-EOF
-      if [[ "$ALLOW_SKIP_PERMISSIONS" -eq 1 ]]; then
-        echo 'Environment="AGY_ALLOW_SKIP_PERMISSIONS=1"'
-      fi
-      cat <<EOF
-ExecStart=$WORKER_CMD
-Restart=on-failure
-RestartSec=3
-StandardOutput=append:$PROJECT_DIR/.agy_bus/logs/worker.systemd.stdout.log
-StandardError=append:$PROJECT_DIR/.agy_bus/logs/worker.systemd.stderr.log
-
-[Install]
-WantedBy=default.target
-EOF
-    } > "$SYSTEMD_UNIT"
-
-    if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
-      if systemctl --user enable --now "$SYSTEMD_SERVICE_NAME" >/dev/null 2>&1; then
-        SERVICE_STATE="active-linux"
-      else
-        SERVICE_STATE="linux-systemd-fallback"
-        echo "⚠️  Written $SYSTEMD_UNIT, but 'systemctl --user enable --now' failed (no user D-Bus session?)."
-        echo "   You can run the worker manually in the background or foreground: $WORKER_CMD"
-      fi
-    else
-      SERVICE_STATE="linux-systemd-fallback"
-      echo "⚠️  Written $SYSTEMD_UNIT, but 'systemctl --user' is unavailable in this session."
-      echo "   In a headless container/WSL without systemd user session, start the worker directly:"
-      echo "   nohup $WORKER_CMD > $PROJECT_DIR/.agy_bus/logs/worker.stdout.log 2>&1 &"
-    fi
-  fi
+if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
+  mkdir -p "$LAUNCH_AGENTS_DIR"
+  launchctl unload -w "$LAUNCH_PLIST" 2>/dev/null || true
+  cp "$PLIST_LOCAL" "$LAUNCH_PLIST"
+  launchctl load -w "$LAUNCH_PLIST"
+  SERVICE_STATE="active-macos"
 fi
 
 # Expose `agy-bus` in ~/.local/bin for direct CLI usage
@@ -400,12 +293,6 @@ case "$SERVICE_STATE" in
   active-macos)
     echo "✅ agy-bus installed and macOS LaunchAgent Worker is running! (dir: ${PROJECT_DIR})"
     ;;
-  active-linux)
-    echo "✅ agy-bus installed and Linux systemd --user Worker is running! (dir: ${PROJECT_DIR})"
-    ;;
-  linux-systemd-fallback)
-    echo "✅ agy-bus installed (systemd --user service written to ${SYSTEMD_UNIT}, start Worker manually if needed; dir: ${PROJECT_DIR})"
-    ;;
   *)
     echo "✅ agy-bus installed (background service skipped; dir: ${PROJECT_DIR})"
     ;;
@@ -414,11 +301,15 @@ echo "   CLI symlink: ${LOCAL_BIN}/agy-bus | Orchestrator Skill: ${SKILL_NOTE}"
 
 cat <<EOF
 
-Next Step — Add Local MCP in Gemini Desktop (Task Mode → Connected Apps → Local MCP):
+Step 2 — Add Local MCP in Gemini Desktop App (Task Mode → Connected Apps → Local MCP):
   - Name:                   agy-bus
   - Description:            Local async task bus for agy CLI
   - Command:                ${MCP_CMD} ${COPIED_NOTE}
   - Allow full file access: Checked (or add ${PROJECT_DIR} to Connected Folders)
+
+Step 3 (Optional) — Import Orchestrator Skill in Gemini Desktop App:
+  - Skill file:             ${PROJECT_DIR}/skills/agy-bus-orchestrator/SKILL.md
+  - Note:                   agy-bus works out of the box without it; importing helps Gemini follow multi-repo & Plan-Then-Execute best practices.
 
 Diagnostics & Management:
   - Health check:           agy-bus doctor   (or ${CLI_CMD} doctor)

@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Stdio Server](https://img.shields.io/badge/MCP-Stdio%20Server-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
-[![Platforms](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-34D399?style=flat-square)](#快速开始)
+[![Platform](https://img.shields.io/badge/Platform-macOS-34D399?style=flat-square)](#快速开始)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
 
 [English](./README.md) | **简体中文**
@@ -23,7 +23,7 @@
 **`agy-bus`** 让 **Gemini 桌面客户端（Task 模式）** 专注于高层次的 **Tech Lead 与架构规划**，同时通过基于 SQLite (WAL) 的本地异步任务总线，将重度编码、跨仓库并发改造与长耗时构建任务交给**宿主机后台 `agy` Worker** 执行。
 
 - **Gemini 桌面客户端**：负责需求拆解、只读规划、多仓库并发派单与结果验收。
-- **后台并发 Worker（`agy-bus-worker`）**：作为系统原生常驻服务运行（macOS `LaunchAgent` / Linux `systemd --user` / Windows `Scheduled Task`），完整继承本机 `PATH`、Git、SSH 密钥与 `agy` 登录态。
+- **后台并发 Worker（`agy-bus-worker`）**：作为 macOS 原生常驻服务（`LaunchAgent`）运行，完整继承本机 `PATH`、Git、SSH 密钥与 `agy` 登录态。
 - **严格隔离边界**：`agy-bus-mcp` 只读写 `.agy_bus/bus.db`、`.agy_bus/capabilities.json` 与 `.agy_bus/logs/`，绝不在受限的 Local MCP 沙箱内直接拉起 `agy`。
 
 ## 实时工作流演示
@@ -50,54 +50,28 @@
 
 ## 快速开始
 
-### 最省心方式：直接让 Gemini Desktop App 帮你安装（推荐）
-
-将下面这句提示词发给 **Gemini Desktop App（Task 模式）**，它会自动读取 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) 并带你完成宿主机安装、自动导入 Skill、配置 Local MCP 与端到端校验：
-
-```text
-请读取 https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/AGENT_INSTALL.md 并按步骤帮我完成 agy-bus 的安装、配置与端到端校验。
-```
-
----
-
-> **零前置依赖**：安装脚本会自动检测并按需安装独立版 [`uv`](https://docs.astral.sh/uv/)（并在 `uv sync` 时自动配置 Python 3.11+）、构建 `.venv`、运行离线 `pytest` 自检、注册系统后台常驻服务，并自动复制 MCP 命令路径到剪贴板。
+> **零前置依赖**：安装脚本会自动检测并按需安装独立版 [`uv`](https://docs.astral.sh/uv/)（并在 `uv sync` 时自动配置 Python 3.11+）、构建 `.venv`、运行离线 `pytest` 自检、注册 macOS `LaunchAgent` 后台服务，并自动复制 MCP 命令路径到剪贴板。
 >
-> 你只需提前在本机安装并登录 [`agy` CLI](https://antigravity.google)。
+> 你只需提前在 macOS 本机安装并登录 [`agy` CLI](https://antigravity.google)。
 
-### 第 1 步：一行命令安装并启动后台 Worker
-
-#### macOS & Linux
+### 第 1 步：一行命令安装并启动 macOS 后台 Worker
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
 ```
 
-#### Windows (PowerShell)
-
-```powershell
-irm https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.ps1 | iex
-```
-
 <details>
 <summary>安装脚本可选参数（自定义目录、跳过服务、开启 <code>--dangerously-skip-permissions</code>、卸载）</summary>
 
-**macOS / Linux (`install.sh`)**：
 - `--dir <path>` — 指定安装目录（默认：`~/.agy-bus`，或环境变量 `AGY_BUS_INSTALL_DIR`）
-- `--no-service` — 仅安装依赖并运行测试，不注册 `LaunchAgent` / `systemd --user`
+- `--no-service` — 仅安装依赖并运行测试，不注册 macOS `LaunchAgent`
 - `--no-skill` — 跳过自动同步 `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`
 - `--allow-skip-permissions` — 在后台服务环境变量中写入 `AGY_ALLOW_SKIP_PERMISSIONS=1`
-- `--uninstall` — 停止并卸载后台常驻服务
-
-**Windows (`install.ps1`)**：
-- `-Dir <path>` — 指定安装目录（默认：`%USERPROFILE%\.agy-bus`）
-- `-NoService` — 跳过注册 `AgyBusWorker` 计划任务
-- `-NoSkill` — 跳过自动同步 `%USERPROFILE%\.gemini\skills\agy-bus-orchestrator\SKILL.md`
-- `-AllowSkipPermissions` — 在 `scripts\run-worker.ps1` 中写入 `AGY_ALLOW_SKIP_PERMISSIONS=1`
-- `-Uninstall` — 停止并移除 `AgyBusWorker` 计划任务
+- `--uninstall` — 停止并卸载 macOS `LaunchAgent` 服务
 
 </details>
 
-### 第 2 步：在 Gemini 桌面客户端添加 Local MCP
+### 第 2 步：在 Gemini 桌面客户端手动添加 Local MCP
 
 打开 **Gemini 桌面客户端 → Task 模式 → Connected Apps → Local MCP**，直接粘贴剪贴板中的命令路径并保存：
 
@@ -105,14 +79,17 @@ irm https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.ps1 | 
 | :--- | :--- |
 | **Name** | `agy-bus` |
 | **Description** | `Local async task bus for agy CLI` |
-| **Command (macOS / Linux)** | `~/.agy-bus/.venv/bin/agy-bus-mcp` *（安装后已自动复制到剪贴板）* |
-| **Command (Windows)** | `%USERPROFILE%\.agy-bus\.venv\Scripts\agy-bus-mcp.exe` *（安装后已自动复制到剪贴板）* |
+| **Command** | `~/.agy-bus/.venv/bin/agy-bus-mcp` *（安装后已自动复制到剪贴板）* |
 | **Allow full file access** | **勾选** *（若不想开启全盘权限，也可将 `~/.agy-bus` 添加至 Connected Folders）* |
 
 > **为什么直接指向 `.venv/bin/agy-bus-mcp` 而不是用 `uv run`？**
 > 跳过 `uv` 启动与缓存目录读取可实现**毫秒级 MCP 握手**，无论是否勾选全盘文件访问都可稳定运行。
 
-> **编排 Skill 与命令行已自动就绪**：安装脚本默认已将 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md) 同步至 `~/.gemini/skills/agy-bus-orchestrator/`，并配置了 `agy-bus` 命令入口。
+### 第 3 步（可选）：在 Gemini 桌面客户端导入编排 Skill
+
+在 Gemini 桌面客户端中导入 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md)（本机安装路径为 `~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md`，安装脚本也已默认同步至 `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`）。
+
+> 不导入该 Skill 时 `agy-bus` 也可开箱即用；导入后可引导 Gemini 遵循多仓库并发与先规划后执行（Plan-Then-Execute）的最佳实践。
 
 ## MCP 工具与资源列表
 
@@ -151,7 +128,7 @@ irm https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.ps1 | 
 
 ## CLI 诊断工具与环境变量
 
-`agy-bus` 提供统一命令行入口（macOS/Linux：`~/.agy-bus/.venv/bin/agy-bus`，Windows：`%USERPROFILE%\.agy-bus\.venv\Scripts\agy-bus.exe`）：
+`agy-bus` 提供统一命令行入口（`~/.agy-bus/.venv/bin/agy-bus`，并已软链至 `~/.local/bin/agy-bus`）：
 
 ```bash
 agy-bus doctor              # 一键体检：Python、bus.db、agy CLI、PATH、Skill 同步与 Worker 心跳
@@ -169,20 +146,19 @@ agy-bus mcp                 # 直接运行 stdio MCP Server
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `AGY_BUS_DIR` | `<项目目录>/.agy_bus` | 存放 `bus.db`、`capabilities.json` 与 `logs/` 的目录 |
-| `AGY_BIN` | 自动探测 | `agy` 可执行文件路径（自动搜索 `PATH` 及各系统常见安装路径） |
+| `AGY_BIN` | 自动探测 | `agy` 可执行文件路径（自动搜索 `PATH` 及 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`） |
 | `AGY_POLL_INTERVAL` | `1.5` | 队列轮询间隔（秒） |
 | `AGY_MAX_WORKERS` | `2` | 跨不同 `cwd` 的最大并发执行线程数 |
 | `AGY_TASK_TIMEOUT` | `1800` | 单任务默认超时时间（秒） |
-| `AGY_NOTIFY` | `1` | 任务完成后发送桌面通知（macOS/Linux 默认开启，`0` 关闭） |
+| `AGY_NOTIFY` | `1` | 任务完成后发送 macOS 桌面通知（默认开启，`0` 关闭） |
 | `AGY_ALLOW_SKIP_PERMISSIONS` | `0` | 安全闸门：仅设为 `1` 时允许任务传入 `skip_permissions=True` |
 | `AGY_CAPABILITIES_INTERVAL` | `600` | 刷新 `agy --version`、`models`、`agents` 与 `usage` 缓存的周期（秒） |
 
 ## 常见问题排查
 
 - **任务一直处于 `pending` 且提示 Worker 心跳离线**：执行 `agy-bus doctor` 检查 Worker 是否运行，并查看 `.agy_bus/logs/worker.*.log`。
-- **Gemini 客户端添加 Local MCP 时点 Next 卡住**：彻底退出客户端（`Cmd + Q` / 托盘退出）后重开以重置本地 MCP 管理器，并确认 `.venv/bin/agy-bus-mcp` 可正常启动。
+- **Gemini 客户端添加 Local MCP 时点 Next 卡住**：彻底退出客户端（`Cmd + Q`）后重开以重置本地 MCP 管理器，并确认 `.venv/bin/agy-bus-mcp` 可正常启动。
 - **Worker 日志报错 `authentication required`**：请确认当前运行后台服务的同一用户在常规终端中已执行 `agy` 完成登录。
-- **Linux 无头容器 / 无 `systemd --user` 会话**：可直接后台拉起 Worker（`nohup ~/.agy-bus/.venv/bin/agy-bus-worker > ~/.agy-bus/.agy_bus/logs/worker.stdout.log 2>&1 &`）。
 - **本地运行测试套件**：
   ```bash
   uv run --offline pytest -v
