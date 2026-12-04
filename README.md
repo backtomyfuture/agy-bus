@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Stdio Server](https://img.shields.io/badge/MCP-Stdio%20Server-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
-[![Platforms](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-34D399?style=flat-square)](#quick-start)
+[![Platform](https://img.shields.io/badge/Platform-macOS-34D399?style=flat-square)](#quick-start)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -23,7 +23,7 @@
 **`agy-bus`** turns **Gemini Desktop (Task Mode)** into a high-level **Tech Lead & Architect** while delegating heavy coding, multi-repo edits, and long-running builds to a **host-side background `agy` Worker** over an asynchronous SQLite (WAL) queue.
 
 - **Gemini Desktop** decomposes requirements, plans safely, dispatches tasks across repositories, and reviews concise results.
-- **Background Worker (`agy-bus-worker`)** runs natively in your host OS (`LaunchAgent` on macOS, `systemd --user` on Linux, `Scheduled Task` on Windows) with full access to your `PATH`, Git, SSH keys, and `agy` login session.
+- **Background Worker (`agy-bus-worker`)** runs natively on macOS (`LaunchAgent`) with full access to your `PATH`, Git, SSH keys, and `agy` login session.
 - **Strict Sandbox Boundary**: `agy-bus-mcp` only touches `.agy_bus/bus.db`, `.agy_bus/capabilities.json`, and `.agy_bus/logs/`—it **never** spawns `agy` inside the MCP sandbox.
 
 ## Live Demo
@@ -50,69 +50,46 @@
 
 ## Quick Start
 
-### Let Gemini Desktop App Install It (Recommended)
-
-Paste this prompt into **Gemini Desktop App (Task Mode)**—it will follow [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) to guide host installation, auto-import the Skill, configure Local MCP, and run end-to-end verification:
-
-```text
-Please read https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/AGENT_INSTALL.md and help me install, configure, and verify agy-bus step by step.
-```
-
----
-
-> **Zero Prerequisites**: Both installers automatically bootstrap standalone [`uv`](https://docs.astral.sh/uv/) (which provisions Python 3.11+ on demand), create `.venv`, run the offline `pytest` verification suite, register the OS background service, and copy the MCP command path to your clipboard.
+> **Zero Prerequisites**: The installer automatically bootstraps standalone [`uv`](https://docs.astral.sh/uv/) (which provisions Python 3.11+ on demand), creates `.venv`, runs the offline `pytest` verification suite, registers the macOS `LaunchAgent` background service, and copies the MCP command path to your clipboard.
 >
-> You only need [`agy` CLI](https://antigravity.google) installed and signed in on your machine.
+> You only need [`agy` CLI](https://antigravity.google) installed and signed in on your Mac.
 
-### Step 1: One-Line Install & Start Background Worker
-
-#### macOS & Linux
+### Step 1: One-Line Install & Start macOS Background Worker
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
 ```
 
-#### Windows (PowerShell)
-
-```powershell
-irm https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.ps1 | iex
-```
-
 <details>
 <summary>Installer options (custom directory, skip service, enable <code>--dangerously-skip-permissions</code>, uninstall)</summary>
 
-**macOS / Linux (`install.sh`)**:
 - `--dir <path>` — Install into a custom directory (default: `~/.agy-bus`, or `AGY_BUS_INSTALL_DIR`)
-- `--no-service` — Sync dependencies and run tests without registering `LaunchAgent` / `systemd --user`
+- `--no-service` — Sync dependencies and run tests without registering the macOS `LaunchAgent`
 - `--no-skill` — Skip syncing `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`
 - `--allow-skip-permissions` — Set `AGY_ALLOW_SKIP_PERMISSIONS=1` in the Worker service environment
-- `--uninstall` — Stop and remove the background service
-
-**Windows (`install.ps1`)**:
-- `-Dir <path>` — Install into a custom directory (default: `%USERPROFILE%\.agy-bus`)
-- `-NoService` — Skip registering the `AgyBusWorker` Scheduled Task
-- `-NoSkill` — Skip syncing `%USERPROFILE%\.gemini\skills\agy-bus-orchestrator\SKILL.md`
-- `-AllowSkipPermissions` — Set `AGY_ALLOW_SKIP_PERMISSIONS=1` in `scripts\run-worker.ps1`
-- `-Uninstall` — Stop and unregister the `AgyBusWorker` Scheduled Task
+- `--uninstall` — Stop and remove the macOS `LaunchAgent` service
 
 </details>
 
-### Step 2: Add Local MCP in Gemini Desktop
+### Step 2: Add Local MCP in Gemini Desktop App
 
-Open **Gemini Desktop → Task Mode → Connected Apps → Local MCP**, paste the copied command path, and save:
+Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, paste the copied command path, and save:
 
 | Field | Value |
 | :--- | :--- |
 | **Name** | `agy-bus` |
 | **Description** | `Local async task bus for agy CLI` |
-| **Command (macOS / Linux)** | `~/.agy-bus/.venv/bin/agy-bus-mcp` *(already copied to clipboard)* |
-| **Command (Windows)** | `%USERPROFILE%\.agy-bus\.venv\Scripts\agy-bus-mcp.exe` *(already copied to clipboard)* |
+| **Command** | `~/.agy-bus/.venv/bin/agy-bus-mcp` *(already copied to clipboard)* |
 | **Allow full file access** | **Checked** *(or add `~/.agy-bus` to Connected Folders instead)* |
 
 > **Why point directly to `.venv/bin/agy-bus-mcp` instead of `uv run`?**
 > Skipping `uv` startup and cache directory lookups gives you **millisecond MCP handshakes** and works reliably even without Full File Access.
 
-> **Orchestrator Skill & CLI ready out of the box**: The installer automatically syncs [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md) into `~/.gemini/skills/agy-bus-orchestrator/` and exposes the `agy-bus` CLI on your `PATH`.
+### Step 3 (Optional): Import Orchestrator Skill in Gemini Desktop App
+
+Import [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md) in Gemini Desktop App (installed locally at `~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md`, and auto-synced by the installer to `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`).
+
+> `agy-bus` works out of the box without it; importing it helps Gemini follow multi-repo & Plan-Then-Execute best practices.
 
 ## MCP Tools & Resources
 
@@ -151,7 +128,7 @@ Open **Gemini Desktop → Task Mode → Connected Apps → Local MCP**, paste th
 
 ## CLI Diagnostics & Environment Variables
 
-`agy-bus` ships a unified management CLI (`~/.agy-bus/.venv/bin/agy-bus` on macOS/Linux, `%USERPROFILE%\.agy-bus\.venv\Scripts\agy-bus.exe` on Windows):
+`agy-bus` ships a unified management CLI (`~/.agy-bus/.venv/bin/agy-bus`, symlinked to `~/.local/bin/agy-bus`):
 
 ```bash
 agy-bus doctor              # Verify Python, bus.db, agy CLI, PATH, Skill sync, and Worker heartbeat
@@ -169,20 +146,19 @@ agy-bus mcp                 # Run the stdio MCP server directly
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `AGY_BUS_DIR` | `<project_dir>/.agy_bus` | Directory storing `bus.db`, `capabilities.json`, and `logs/` |
-| `AGY_BIN` | Auto-detected | Path to `agy` executable (`PATH` and standard macOS/Linux/Windows install paths) |
+| `AGY_BIN` | Auto-detected | Path to `agy` executable (`PATH` and standard macOS paths: `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) |
 | `AGY_POLL_INTERVAL` | `1.5` | Queue polling interval in seconds |
 | `AGY_MAX_WORKERS` | `2` | Maximum concurrent `agy` subprocesses across distinct `cwd`s |
 | `AGY_TASK_TIMEOUT` | `1800` | Default per-task timeout in seconds |
-| `AGY_NOTIFY` | `1` | Desktop notification on completion (`1` enabled on macOS/Linux; `0` to disable) |
+| `AGY_NOTIFY` | `1` | macOS desktop notification on completion (`1` enabled; `0` to disable) |
 | `AGY_ALLOW_SKIP_PERMISSIONS` | `0` | Must be set to `1` on the Worker to allow `skip_permissions=True` |
 | `AGY_CAPABILITIES_INTERVAL` | `600` | Refresh interval (seconds) for probing `agy --version`, `models`, `agents`, and `usage` |
 
 ## Troubleshooting
 
 - **Task stays `pending` with stale Worker warning**: Run `agy-bus doctor` to check whether the background Worker is running and inspect `.agy_bus/logs/worker.*.log`.
-- **Gemini Desktop hangs on "Next" when adding Local MCP**: Fully quit Gemini Desktop (`Cmd + Q` / tray quit) and relaunch it to reset its local MCP manager, then verify `.venv/bin/agy-bus-mcp` launches cleanly.
-- **`authentication required` inside Worker logs**: Ensure `agy` is signed in from your normal OS terminal under the same user account running the background service.
-- **Linux headless / container without `systemd --user`**: Start the worker manually in the background (`nohup ~/.agy-bus/.venv/bin/agy-bus-worker > ~/.agy-bus/.agy_bus/logs/worker.stdout.log 2>&1 &`).
+- **Gemini Desktop hangs on "Next" when adding Local MCP**: Fully quit Gemini Desktop (`Cmd + Q`) and relaunch it to reset its local MCP manager, then verify `.venv/bin/agy-bus-mcp` launches cleanly.
+- **`authentication required` inside Worker logs**: Ensure `agy` is signed in from your normal macOS terminal under the same user account running the background service.
 - **Run test suite locally**:
   ```bash
   uv run --offline pytest -v

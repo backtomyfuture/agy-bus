@@ -6,7 +6,7 @@ streams logs in real time, supports cancelling running tasks cleanly, collects
 git diff summaries, writes concise summaries back to SQLite, and maintains a
 cached `capabilities.json` (agy version, structured models/agents/usage, heartbeat).
 
-Cross-platform: supports macOS, Linux, and Windows.
+Designed for macOS (compatible with POSIX environments).
 """
 
 from __future__ import annotations
@@ -37,24 +37,15 @@ logger = logging.getLogger("agy_bus.worker")
 
 
 def _default_agy_bin() -> str:
-    for name in ("agy", "agy.exe", "agy.cmd"):
-        found = shutil.which(name)
-        if found:
-            return found
+    found = shutil.which("agy")
+    if found:
+        return found
     home = Path.home()
-    if sys.platform == "win32":
-        local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
-        candidates = (
-            home / ".local" / "bin" / "agy.exe",
-            local_app / "Programs" / "antigravity" / "agy.exe",
-            local_app / "agy" / "agy.exe",
-        )
-    else:
-        candidates = (
-            Path("/opt/homebrew/bin/agy"),
-            Path("/usr/local/bin/agy"),
-            home / ".local" / "bin" / "agy",
-        )
+    candidates = (
+        Path("/opt/homebrew/bin/agy"),
+        Path("/usr/local/bin/agy"),
+        home / ".local" / "bin" / "agy",
+    )
     for candidate in candidates:
         if candidate.exists():
             return str(candidate)
@@ -423,14 +414,6 @@ def _terminate_process_tree(proc: subprocess.Popen[str], grace_seconds: float = 
     if proc.poll() is not None:
         return
     try:
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-            return
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -454,29 +437,20 @@ def _terminate_process_tree(proc: subprocess.Popen[str], grace_seconds: float = 
 
 
 def send_notification(title: str, message: str) -> None:
-    """Send a cross-platform desktop notification; never raises."""
+    """Send a macOS desktop notification via osascript; never raises."""
+    if sys.platform != "darwin":
+        return
     try:
-        if sys.platform == "darwin":
-            safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-            safe_msg = message.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:180]
-            script = f'display notification "{safe_msg}" with title "{safe_title}"'
-            subprocess.run(
-                ["/usr/bin/osascript", "-e", script],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        elif sys.platform.startswith("linux"):
-            notify_bin = shutil.which("notify-send")
-            if notify_bin:
-                subprocess.run(
-                    [notify_bin, title, message[:180]],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
+        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        safe_msg = message.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")[:180]
+        script = f'display notification "{safe_msg}" with title "{safe_title}"'
+        subprocess.run(
+            ["/usr/bin/osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
     except Exception as exc:
         logger.debug("Desktop notification skipped/failed: %s", exc)
 
@@ -619,12 +593,6 @@ class AgyBusWorker:
                 note = "Task cancelled by user before process launch."
                 summary = truncate_summary(note)
             else:
-                popen_kwargs: dict[str, Any] = {}
-                if sys.platform == "win32":
-                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                else:
-                    popen_kwargs["start_new_session"] = True
-
                 proc = subprocess.Popen(
                     cmd,
                     cwd=cwd,
@@ -634,7 +602,7 @@ class AgyBusWorker:
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
-                    **popen_kwargs,
+                    start_new_session=True,
                 )
                 db.set_task_pid(task_id, proc.pid, bus_dir=self.config.bus_dir)
 

@@ -15,8 +15,6 @@ from agy_bus import db, mcp_server, worker
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PLIST_LABEL = "com.local.agy-bus.worker"
-SYSTEMD_SERVICE_NAME = "agy-bus-worker.service"
-WIN_TASK_NAME = "AgyBusWorker"
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -68,9 +66,8 @@ def _cmd_doctor(as_json: bool = False) -> int:
     caps = db.read_capabilities(bus_dir)
     worker_alive, hb_age = mcp_server._compute_worker_liveness(caps)
 
-    exe_name = "agy-bus-mcp.exe" if sys.platform == "win32" else "agy-bus-mcp"
-    venv_mcp = Path(sys.executable).parent / exe_name
-    mcp_path = str(venv_mcp) if venv_mcp.exists() else (shutil.which(exe_name) or str(venv_mcp))
+    venv_mcp = Path(sys.executable).parent / "agy-bus-mcp"
+    mcp_path = str(venv_mcp) if venv_mcp.exists() else (shutil.which("agy-bus-mcp") or str(venv_mcp))
     cli_in_path = shutil.which("agy-bus")
 
     skill_dst = _skill_dest_path()
@@ -176,8 +173,6 @@ def _cmd_logs(task_id: str | None, lines: int) -> int:
         logs_dir = db.get_logs_dir(bus_dir)
         candidates = [
             logs_dir / "worker.launchd.stderr.log",
-            logs_dir / "worker.systemd.stderr.log",
-            logs_dir / "worker.stderr.log",
             logs_dir / "mcp_server.log",
         ]
         existing = [p for p in candidates if p.is_file()]
@@ -209,45 +204,18 @@ def _cmd_clean(days: int, keep_min: int, dry_run: bool) -> int:
 
 
 def _cmd_restart() -> int:
-    if sys.platform == "darwin":
-        plist = Path.home() / "Library" / "LaunchAgents" / f"{PLIST_LABEL}.plist"
-        if not plist.is_file():
-            print(f"macOS LaunchAgent plist not found: {plist}", file=sys.stderr)
-            print("Run install.sh first, or start foreground worker with `agy-bus worker`.", file=sys.stderr)
-            return 1
-        subprocess.run(["launchctl", "unload", "-w", str(plist)], check=False)
-        proc = subprocess.run(["launchctl", "load", "-w", str(plist)], check=False)
-        if proc.returncode == 0:
-            print(f"Restarted macOS LaunchAgent: {PLIST_LABEL}")
-            return 0
-        print("Failed to reload macOS LaunchAgent.", file=sys.stderr)
-        return proc.returncode
-
-    if sys.platform.startswith("linux"):
-        if not shutil.which("systemctl"):
-            print("systemctl not found; restart `agy-bus-worker` manually.", file=sys.stderr)
-            return 1
-        proc = subprocess.run(["systemctl", "--user", "restart", SYSTEMD_SERVICE_NAME], check=False)
-        if proc.returncode == 0:
-            print(f"Restarted systemd user service: {SYSTEMD_SERVICE_NAME}")
-            return 0
-        print(f"Failed to restart {SYSTEMD_SERVICE_NAME}.", file=sys.stderr)
-        return proc.returncode
-
-    if sys.platform == "win32":
-        ps_cmd = (
-            f"Stop-ScheduledTask -TaskName '{WIN_TASK_NAME}' -ErrorAction SilentlyContinue; "
-            f"Start-ScheduledTask -TaskName '{WIN_TASK_NAME}'"
-        )
-        proc = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps_cmd], check=False)
-        if proc.returncode == 0:
-            print(f"Restarted Windows Scheduled Task: {WIN_TASK_NAME}")
-            return 0
-        print(f"Failed to restart Scheduled Task {WIN_TASK_NAME}.", file=sys.stderr)
-        return proc.returncode
-
-    print(f"Unsupported platform for service restart: {sys.platform}", file=sys.stderr)
-    return 1
+    plist = Path.home() / "Library" / "LaunchAgents" / f"{PLIST_LABEL}.plist"
+    if not plist.is_file():
+        print(f"macOS LaunchAgent plist not found: {plist}", file=sys.stderr)
+        print("Run install.sh first, or start foreground worker with `agy-bus worker`.", file=sys.stderr)
+        return 1
+    subprocess.run(["launchctl", "unload", "-w", str(plist)], check=False)
+    proc = subprocess.run(["launchctl", "load", "-w", str(plist)], check=False)
+    if proc.returncode == 0:
+        print(f"Restarted macOS LaunchAgent: {PLIST_LABEL}")
+        return 0
+    print("Failed to reload macOS LaunchAgent.", file=sys.stderr)
+    return proc.returncode
 
 
 def _cmd_update(no_restart: bool, no_skill: bool) -> int:
@@ -286,12 +254,12 @@ def _cmd_update(no_restart: bool, no_skill: bool) -> int:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="agy-bus",
-        description="Local async MCP task bus bridging Gemini Desktop and agy CLI.",
+        description="Local async MCP task bus bridging Gemini Desktop App (macOS) and agy CLI.",
     )
     sub = parser.add_subparsers(dest="command")
 
     p_doctor = sub.add_parser("doctor", help="Check environment, agy CLI, SQLite DB, PATH, Skill, and Worker health.")
-    p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON for AI Agents and scripts.")
+    p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
 
     p_status = sub.add_parser("status", help="Show Worker status and recent tasks.")
     p_status.add_argument("--limit", type=int, default=10, help="Max tasks to show (default: 10).")
@@ -306,7 +274,7 @@ def main(argv: list[str] | None = None) -> None:
     p_clean.add_argument("--keep-min", type=int, default=50, help="Always retain at least N newest tasks (default: 50).")
     p_clean.add_argument("--dry-run", action="store_true", help="Preview what would be removed without deleting.")
 
-    sub.add_parser("restart", help="Restart the background agy-bus Worker service.")
+    sub.add_parser("restart", help="Restart the macOS LaunchAgent Worker service.")
 
     p_update = sub.add_parser("update", help="Pull latest agy-bus, sync dependencies, update Skill, and restart Worker.")
     p_update.add_argument("--no-restart", action="store_true", help="Skip restarting the background Worker.")
