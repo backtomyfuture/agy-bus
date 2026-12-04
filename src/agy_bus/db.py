@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled")
 VALID_MODES = ("accept-edits", "auto", "plan")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DB_PATHS: set[Path] = set()
 
 
 def utc_now_iso() -> str:
@@ -83,22 +88,38 @@ def read_capabilities(bus_dir: str | Path | None = None) -> dict[str, Any] | Non
 
 
 def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
-    """Open a SQLite connection configured with WAL mode and busy_timeout."""
+    """Open a lightweight SQLite connection with per-connection pragmas.
+
+    WAL mode is persisted on the database file once during `init_db()` so hot
+    polling paths avoid repeated `PRAGMA journal_mode=WAL` write checks.
+    """
     base = get_bus_dir(bus_dir)
-    base.mkdir(parents=True, exist_ok=True)
-    (base / "logs").mkdir(parents=True, exist_ok=True)
+    db_path = base / "bus.db"
+    if db_path not in _INITIALIZED_DB_PATHS:
+        base.mkdir(parents=True, exist_ok=True)
+        (base / "logs").mkdir(parents=True, exist_ok=True)
 
     conn = sqlite3.connect(
-        str(base / "bus.db"),
+        str(db_path),
         timeout=10.0,
         isolation_level=None,  # Explicit transaction management (BEGIN IMMEDIATE)
         check_same_thread=False,
     )
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=10000;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
+
+
+@contextmanager
+def _db_conn(bus_dir: str | Path | None = None) -> Iterator[sqlite3.Connection]:
+    """Ensure the DB is initialized (cached per process) and yield a managed connection."""
+    init_db(bus_dir)
+    conn = connect_db(bus_dir)
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
@@ -128,53 +149,68 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
 
 
 def init_db(bus_dir: str | Path | None = None) -> Path:
-    """Ensure bus directories and the tasks table exist."""
-    conn = connect_db(bus_dir)
-    try:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tasks (
-                id TEXT PRIMARY KEY,
-                prompt TEXT NOT NULL,
-                cwd TEXT NOT NULL,
-                mode TEXT NOT NULL DEFAULT 'accept-edits',
-                use_sandbox INTEGER NOT NULL DEFAULT 1,
-                conversation_id TEXT,
-                model TEXT,
-                effort TEXT,
-                agent TEXT,
-                add_dirs TEXT,
-                json_schema TEXT,
-                continue_latest INTEGER NOT NULL DEFAULT 0,
-                timeout_seconds INTEGER,
-                disable_slash_commands INTEGER NOT NULL DEFAULT 0,
-                settings TEXT,
-                project TEXT,
-                remote_agent INTEGER NOT NULL DEFAULT 0,
-                skip_permissions INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'pending',
-                exit_code INTEGER,
-                summary TEXT,
-                log_path TEXT NOT NULL,
-                started_at TEXT,
-                pid INTEGER,
-                cancel_requested INTEGER NOT NULL DEFAULT 0,
-                git_diff_stat TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            """
-        )
-        _migrate_schema(conn)
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_tasks_status_created
-            ON tasks (status, created_at);
-            """
-        )
-    finally:
-        conn.close()
-    return get_db_path(bus_dir)
+    """Ensure bus directories, WAL mode, and the tasks table exist (idempotent per process)."""
+    db_path = get_db_path(bus_dir)
+    if db_path in _INITIALIZED_DB_PATHS and db_path.is_file():
+        return db_path
+
+    with _INIT_LOCK:
+        if db_path in _INITIALIZED_DB_PATHS and db_path.is_file():
+            return db_path
+        _INITIALIZED_DB_PATHS.discard(db_path)
+
+        base = db_path.parent
+        base.mkdir(parents=True, exist_ok=True)
+        (base / "logs").mkdir(parents=True, exist_ok=True)
+
+        conn = connect_db(bus_dir)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY,
+                    prompt TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'accept-edits',
+                    use_sandbox INTEGER NOT NULL DEFAULT 1,
+                    conversation_id TEXT,
+                    model TEXT,
+                    effort TEXT,
+                    agent TEXT,
+                    add_dirs TEXT,
+                    json_schema TEXT,
+                    continue_latest INTEGER NOT NULL DEFAULT 0,
+                    timeout_seconds INTEGER,
+                    disable_slash_commands INTEGER NOT NULL DEFAULT 0,
+                    settings TEXT,
+                    project TEXT,
+                    remote_agent INTEGER NOT NULL DEFAULT 0,
+                    skip_permissions INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    exit_code INTEGER,
+                    summary TEXT,
+                    log_path TEXT NOT NULL,
+                    started_at TEXT,
+                    pid INTEGER,
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    git_diff_stat TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            _migrate_schema(conn)
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tasks_status_created
+                ON tasks (status, created_at);
+                """
+            )
+        finally:
+            conn.close()
+        _INITIALIZED_DB_PATHS.add(db_path)
+    return db_path
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -261,67 +297,64 @@ def enqueue_task(
     dirs_json = json.dumps(clean_dirs, ensure_ascii=False) if clean_dirs else None
 
     normalized_cwd = canonicalize_cwd(cwd)
-    init_db(bus_dir)
 
     task_id = f"task_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     log_path = str(get_logs_dir(bus_dir) / f"{task_id}.log")
     now = utc_now_iso()
 
-    conn = connect_db(bus_dir)
-    try:
-        conn.execute("BEGIN IMMEDIATE;")
-        conn.execute(
-            """
-            INSERT INTO tasks (
-                id, prompt, cwd, mode, use_sandbox, conversation_id,
-                model, effort, agent, add_dirs,
-                json_schema, continue_latest, timeout_seconds,
-                disable_slash_commands, settings, project,
-                remote_agent, skip_permissions,
-                status, exit_code, summary, log_path,
-                started_at, pid, cancel_requested, git_diff_stat,
-                created_at, updated_at
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?,
-                ?, ?, ?,
-                ?, ?, ?,
-                ?, ?,
-                'pending', NULL, NULL, ?,
-                NULL, NULL, 0, NULL,
-                ?, ?
-            );
-            """,
-            (
-                task_id,
-                prompt,
-                normalized_cwd,
-                mode,
-                1 if use_sandbox else 0,
-                clean_conv_id,
-                clean_model,
-                clean_effort,
-                clean_agent,
-                dirs_json,
-                clean_schema,
-                1 if continue_latest else 0,
-                clean_timeout,
-                1 if disable_slash_commands else 0,
-                clean_settings,
-                clean_project,
-                1 if remote_agent else 0,
-                1 if skip_permissions else 0,
-                log_path,
-                now,
-                now,
-            ),
-        )
-        conn.execute("COMMIT;")
-    except Exception:
-        conn.execute("ROLLBACK;")
-        raise
-    finally:
-        conn.close()
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, prompt, cwd, mode, use_sandbox, conversation_id,
+                    model, effort, agent, add_dirs,
+                    json_schema, continue_latest, timeout_seconds,
+                    disable_slash_commands, settings, project,
+                    remote_agent, skip_permissions,
+                    status, exit_code, summary, log_path,
+                    started_at, pid, cancel_requested, git_diff_stat,
+                    created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?,
+                    'pending', NULL, NULL, ?,
+                    NULL, NULL, 0, NULL,
+                    ?, ?
+                );
+                """,
+                (
+                    task_id,
+                    prompt,
+                    normalized_cwd,
+                    mode,
+                    1 if use_sandbox else 0,
+                    clean_conv_id,
+                    clean_model,
+                    clean_effort,
+                    clean_agent,
+                    dirs_json,
+                    clean_schema,
+                    1 if continue_latest else 0,
+                    clean_timeout,
+                    1 if disable_slash_commands else 0,
+                    clean_settings,
+                    clean_project,
+                    1 if remote_agent else 0,
+                    1 if skip_permissions else 0,
+                    log_path,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
 
     return {
         "task_id": task_id,
@@ -352,64 +385,61 @@ def claim_next_task(
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
     """Atomically claim the oldest pending task whose cwd is not currently busy."""
-    init_db(bus_dir)
     busy_set = {canonicalize_cwd(c) for c in busy_cwds if c}
 
-    conn = connect_db(bus_dir)
-    try:
-        conn.execute("BEGIN IMMEDIATE;")
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
 
-        # Also guard against any running task already recorded in SQLite
-        running_rows = conn.execute(
-            "SELECT DISTINCT cwd FROM tasks WHERE status = 'running';"
-        ).fetchall()
-        for r in running_rows:
-            busy_set.add(canonicalize_cwd(r["cwd"]))
+            # Also guard against any running task already recorded in SQLite
+            running_rows = conn.execute(
+                "SELECT DISTINCT cwd FROM tasks WHERE status = 'running';"
+            ).fetchall()
+            for r in running_rows:
+                busy_set.add(canonicalize_cwd(r["cwd"]))
 
-        pending_rows = conn.execute(
-            """
-            SELECT * FROM tasks
-            WHERE status = 'pending'
-            ORDER BY created_at ASC, rowid ASC;
-            """
-        ).fetchall()
+            pending_rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE status = 'pending'
+                ORDER BY created_at ASC, rowid ASC;
+                """
+            ).fetchall()
 
-        selected: sqlite3.Row | None = None
-        for row in pending_rows:
-            if canonicalize_cwd(row["cwd"]) not in busy_set:
-                selected = row
-                break
+            selected: sqlite3.Row | None = None
+            for row in pending_rows:
+                if canonicalize_cwd(row["cwd"]) not in busy_set:
+                    selected = row
+                    break
 
-        if selected is None:
+            if selected is None:
+                conn.execute("COMMIT;")
+                return None
+
+            now = utc_now_iso()
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'running',
+                    started_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'pending';
+                """,
+                (now, now, selected["id"]),
+            )
+            if cur.rowcount != 1:
+                conn.execute("ROLLBACK;")
+                return None
+
+            claimed = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?;",
+                (selected["id"],),
+            ).fetchone()
             conn.execute("COMMIT;")
-            return None
-
-        now = utc_now_iso()
-        cur = conn.execute(
-            """
-            UPDATE tasks
-            SET status = 'running',
-                started_at = ?,
-                updated_at = ?
-            WHERE id = ? AND status = 'pending';
-            """,
-            (now, now, selected["id"]),
-        )
-        if cur.rowcount != 1:
+            return _row_to_dict(claimed) if claimed is not None else None
+        except Exception:
             conn.execute("ROLLBACK;")
-            return None
-
-        claimed = conn.execute(
-            "SELECT * FROM tasks WHERE id = ?;",
-            (selected["id"],),
-        ).fetchone()
-        conn.execute("COMMIT;")
-        return _row_to_dict(claimed) if claimed is not None else None
-    except Exception:
-        conn.execute("ROLLBACK;")
-        raise
-    finally:
-        conn.close()
+            raise
 
 
 def set_task_pid(
@@ -419,23 +449,21 @@ def set_task_pid(
 ) -> None:
     """Record or clear the active subprocess PID for a running task."""
     now = utc_now_iso()
-    conn = connect_db(bus_dir)
-    try:
-        conn.execute("BEGIN IMMEDIATE;")
-        conn.execute(
-            """
-            UPDATE tasks
-            SET pid = ?, updated_at = ?
-            WHERE id = ?;
-            """,
-            (pid, now, task_id),
-        )
-        conn.execute("COMMIT;")
-    except Exception:
-        conn.execute("ROLLBACK;")
-        raise
-    finally:
-        conn.close()
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                UPDATE tasks
+                SET pid = ?, updated_at = ?
+                WHERE id = ?;
+                """,
+                (pid, now, task_id),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
 
 
 def is_cancel_requested(
@@ -443,15 +471,12 @@ def is_cancel_requested(
     bus_dir: str | Path | None = None,
 ) -> bool:
     """Return True if cancellation has been requested for the given task."""
-    conn = connect_db(bus_dir)
-    try:
+    with _db_conn(bus_dir) as conn:
         row = conn.execute(
             "SELECT cancel_requested FROM tasks WHERE id = ?;",
             (task_id,),
         ).fetchone()
         return bool(row["cancel_requested"]) if row is not None else False
-    finally:
-        conn.close()
 
 
 def complete_task(
@@ -468,40 +493,34 @@ def complete_task(
         raise ValueError(f"Terminal status must be 'done', 'failed', or 'cancelled', got: {status!r}")
 
     now = utc_now_iso()
-    conn = connect_db(bus_dir)
-    try:
-        conn.execute("BEGIN IMMEDIATE;")
-        conn.execute(
-            """
-            UPDATE tasks
-            SET status = ?,
-                exit_code = ?,
-                summary = ?,
-                conversation_id = COALESCE(?, conversation_id),
-                git_diff_stat = COALESCE(?, git_diff_stat),
-                pid = NULL,
-                updated_at = ?
-            WHERE id = ?;
-            """,
-            (status, exit_code, summary, conversation_id, git_diff_stat, now, task_id),
-        )
-        conn.execute("COMMIT;")
-    except Exception:
-        conn.execute("ROLLBACK;")
-        raise
-    finally:
-        conn.close()
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?,
+                    exit_code = ?,
+                    summary = ?,
+                    conversation_id = COALESCE(?, conversation_id),
+                    git_diff_stat = COALESCE(?, git_diff_stat),
+                    pid = NULL,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (status, exit_code, summary, conversation_id, git_diff_stat, now, task_id),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
 
 
 def get_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, Any] | None:
     """Fetch a single task record by ID."""
-    init_db(bus_dir)
-    conn = connect_db(bus_dir)
-    try:
+    with _db_conn(bus_dir) as conn:
         row = conn.execute("SELECT * FROM tasks WHERE id = ?;", (task_id,)).fetchone()
         return _row_to_dict(row) if row is not None else None
-    finally:
-        conn.close()
 
 
 def list_tasks(
@@ -514,9 +533,7 @@ def list_tasks(
         raise ValueError(f"status must be one of {VALID_STATUSES}, got: {status!r}")
     safe_limit = max(1, min(int(limit), 200))
 
-    init_db(bus_dir)
-    conn = connect_db(bus_dir)
-    try:
+    with _db_conn(bus_dir) as conn:
         if status is not None:
             rows = conn.execute(
                 """
@@ -537,80 +554,75 @@ def list_tasks(
                 (safe_limit,),
             ).fetchall()
         return [_row_to_dict(r) for r in rows]
-    finally:
-        conn.close()
 
 
 def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, Any]:
     """Cancel a pending task immediately, or signal the Worker to terminate a running task."""
-    init_db(bus_dir)
     now = utc_now_iso()
-    conn = connect_db(bus_dir)
-    try:
-        conn.execute("BEGIN IMMEDIATE;")
-        row = conn.execute(
-            "SELECT id, status, cancel_requested FROM tasks WHERE id = ?;",
-            (task_id,),
-        ).fetchone()
-        if row is None:
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                "SELECT id, status, cancel_requested FROM tasks WHERE id = ?;",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("COMMIT;")
+                return {
+                    "task_id": task_id,
+                    "cancelled": False,
+                    "status": None,
+                    "message": f"Task not found: {task_id}",
+                }
+
+            if row["status"] == "pending":
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'cancelled',
+                        cancel_requested = 1,
+                        summary = 'Cancelled by user before execution.',
+                        updated_at = ?
+                    WHERE id = ? AND status = 'pending';
+                    """,
+                    (now, task_id),
+                )
+                conn.execute("COMMIT;")
+                return {
+                    "task_id": task_id,
+                    "cancelled": True,
+                    "status": "cancelled",
+                    "message": "Task cancelled before execution.",
+                }
+
+            if row["status"] == "running":
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET cancel_requested = 1,
+                        updated_at = ?
+                    WHERE id = ? AND status = 'running';
+                    """,
+                    (now, task_id),
+                )
+                conn.execute("COMMIT;")
+                return {
+                    "task_id": task_id,
+                    "cancelled": True,
+                    "status": "cancelling",
+                    "message": "Cancellation requested for running task; Worker will terminate the process shortly.",
+                }
+
             conn.execute("COMMIT;")
             return {
                 "task_id": task_id,
                 "cancelled": False,
-                "status": None,
-                "message": f"Task not found: {task_id}",
+                "status": row["status"],
+                "message": f"Cannot cancel task in '{row['status']}' state (already finished).",
             }
-
-        if row["status"] == "pending":
-            conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'cancelled',
-                    cancel_requested = 1,
-                    summary = 'Cancelled by user before execution.',
-                    updated_at = ?
-                WHERE id = ? AND status = 'pending';
-                """,
-                (now, task_id),
-            )
-            conn.execute("COMMIT;")
-            return {
-                "task_id": task_id,
-                "cancelled": True,
-                "status": "cancelled",
-                "message": "Task cancelled before execution.",
-            }
-
-        if row["status"] == "running":
-            conn.execute(
-                """
-                UPDATE tasks
-                SET cancel_requested = 1,
-                    updated_at = ?
-                WHERE id = ? AND status = 'running';
-                """,
-                (now, task_id),
-            )
-            conn.execute("COMMIT;")
-            return {
-                "task_id": task_id,
-                "cancelled": True,
-                "status": "cancelling",
-                "message": "Cancellation requested for running task; Worker will terminate the process shortly.",
-            }
-
-        conn.execute("COMMIT;")
-        return {
-            "task_id": task_id,
-            "cancelled": False,
-            "status": row["status"],
-            "message": f"Cannot cancel task in '{row['status']}' state (already finished).",
-        }
-    except Exception:
-        conn.execute("ROLLBACK;")
-        raise
-    finally:
-        conn.close()
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
 
 
 def recover_stale_tasks(
@@ -618,30 +630,27 @@ def recover_stale_tasks(
     bus_dir: str | Path | None = None,
 ) -> int:
     """Mark any leftover 'running' tasks from a crashed worker as 'failed'."""
-    init_db(bus_dir)
     now = utc_now_iso()
-    conn = connect_db(bus_dir)
-    try:
-        conn.execute("BEGIN IMMEDIATE;")
-        cur = conn.execute(
-            """
-            UPDATE tasks
-            SET status = 'failed',
-                pid = NULL,
-                summary = COALESCE(NULLIF(summary, ''), ?),
-                updated_at = ?
-            WHERE status = 'running';
-            """,
-            (reason, now),
-        )
-        count = cur.rowcount
-        conn.execute("COMMIT;")
-        return count
-    except Exception:
-        conn.execute("ROLLBACK;")
-        raise
-    finally:
-        conn.close()
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'failed',
+                    pid = NULL,
+                    summary = COALESCE(NULLIF(summary, ''), ?),
+                    updated_at = ?
+                WHERE status = 'running';
+                """,
+                (reason, now),
+            )
+            count = cur.rowcount
+            conn.execute("COMMIT;")
+            return count
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
 
 
 def prune_tasks(
@@ -655,60 +664,57 @@ def prune_tasks(
     safe_min = max(0, int(keep_min))
     cutoff = (datetime.now(timezone.utc) - timedelta(days=safe_days)).isoformat(timespec="milliseconds")
 
-    init_db(bus_dir)
-    conn = connect_db(bus_dir)
-    try:
-        conn.execute("BEGIN IMMEDIATE;")
-        keep_rows = conn.execute(
-            """
-            SELECT id FROM tasks
-            ORDER BY created_at DESC, rowid DESC
-            LIMIT ?;
-            """,
-            (safe_min,),
-        ).fetchall()
-        keep_ids = {r["id"] for r in keep_rows}
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            keep_rows = conn.execute(
+                """
+                SELECT id FROM tasks
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?;
+                """,
+                (safe_min,),
+            ).fetchall()
+            keep_ids = {r["id"] for r in keep_rows}
 
-        candidates = conn.execute(
-            """
-            SELECT id, log_path FROM tasks
-            WHERE status IN ('done', 'failed', 'cancelled')
-              AND updated_at < ?;
-            """,
-            (cutoff,),
-        ).fetchall()
+            candidates = conn.execute(
+                """
+                SELECT id, log_path FROM tasks
+                WHERE status IN ('done', 'failed', 'cancelled')
+                  AND updated_at < ?;
+                """,
+                (cutoff,),
+            ).fetchall()
 
-        to_delete = [r for r in candidates if r["id"] not in keep_ids]
-        deleted_tasks = len(to_delete)
-        deleted_logs = 0
-        freed_bytes = 0
+            to_delete = [r for r in candidates if r["id"] not in keep_ids]
+            deleted_tasks = len(to_delete)
+            deleted_logs = 0
+            freed_bytes = 0
 
-        for row in to_delete:
-            log_file = Path(row["log_path"])
-            if log_file.is_file():
-                try:
-                    size = log_file.stat().st_size
-                except OSError:
-                    size = 0
-                freed_bytes += size
-                deleted_logs += 1
-                if not dry_run:
+            for row in to_delete:
+                log_file = Path(row["log_path"])
+                if log_file.is_file():
                     try:
-                        log_file.unlink()
+                        size = log_file.stat().st_size
                     except OSError:
-                        pass
+                        size = 0
+                    freed_bytes += size
+                    deleted_logs += 1
+                    if not dry_run:
+                        try:
+                            log_file.unlink()
+                        except OSError:
+                            pass
 
-        if not dry_run and to_delete:
-            conn.executemany(
-                "DELETE FROM tasks WHERE id = ?;",
-                [(r["id"],) for r in to_delete],
-            )
-        conn.execute("COMMIT;")
-    except Exception:
-        conn.execute("ROLLBACK;")
-        raise
-    finally:
-        conn.close()
+            if not dry_run and to_delete:
+                conn.executemany(
+                    "DELETE FROM tasks WHERE id = ?;",
+                    [(r["id"],) for r in to_delete],
+                )
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
 
     return {
         "deleted_tasks": deleted_tasks,
