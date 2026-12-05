@@ -107,7 +107,7 @@ Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, past
 > **Why point directly to `.venv/bin/agy-bus-mcp` instead of `uv run`?**
 > Skipping `uv` startup and cache directory lookups gives you **millisecond MCP handshakes** and works reliably even without Full File Access.
 >
-> **No separate Skill install required:** `agy-bus-mcp` delivers its core orchestration rules automatically through MCP `SERVER_INSTRUCTIONS`, so adding the Local MCP above is all you need. An optional extended playbook is still provided at [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md).
+> **No separate Skill install required:** `agy-bus-mcp` embeds its core Gemini-first & session-reuse rules directly in its MCP tool descriptions (and `SERVER_INSTRUCTIONS` for clients that read it), so adding the Local MCP above is all you need. An optional extended playbook is still provided at [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md).
 
 ## MCP Tools & Resources
 
