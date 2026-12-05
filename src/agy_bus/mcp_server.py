@@ -38,6 +38,7 @@ Operating rules:
 2. Enqueue self-contained prompts (goal, scope, constraints, verification command) via `enqueue_task`.
    - You can pass `preset` ('quick', 'plan', 'code', 'deep') for sensible defaults; explicit `mode`/`effort`/`timeout_seconds` override the preset.
    - `preset="code"` and `preset="deep"` default to `mode="accept-edits"` (not `auto`).
+   - When the task needs to run shell commands headlessly (tests, builds, linters), pass `skip_permissions=True` (keeping `use_sandbox=True`, the default): in headless print mode, `mode="accept-edits"` only auto-approves file edits and auto-denies shell commands.
    - When `model` is omitted, a Gemini model is selected from the Worker capabilities cache so third-party (Claude/GPT) quota is not used by default.
    - Do not set `disable_slash_commands=True` merely because the prompt contains `/` paths — that flag disables agy plan mode.
    - Tasks in different `cwd`s run in parallel; tasks in the same `cwd` serialize automatically.

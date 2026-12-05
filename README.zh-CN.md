@@ -99,12 +99,8 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 
 > **为什么直接指向 `.venv/bin/agy-bus-mcp` 而不是用 `uv run`？**
 > 跳过 `uv` 启动与缓存目录读取可实现**毫秒级 MCP 握手**，无论是否勾选全盘文件访问都可稳定运行。
-
-### 第 3 步（可选）：在 Gemini 桌面客户端导入编排 Skill
-
-在 Gemini 桌面客户端中导入 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md)（本机安装路径为 `~/.agy-bus/skills/agy-bus-orchestrator/SKILL.md`，安装脚本也已默认同步至 `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`）。
-
-> 不导入该 Skill 时 `agy-bus` 也可开箱即用；导入后可引导 Gemini 遵循多仓库并发与先规划后执行（Plan-Then-Execute）的最佳实践。
+>
+> **无需单独安装 Skill：** `agy-bus-mcp` 已通过 MCP `SERVER_INSTRUCTIONS` 自动内置核心编排规则，配完 Local MCP 即可开箱即用。如需进阶模板，仓库仍提供可选的 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md)（并自动同步至 `~/.gemini/skills/` 供 Gemini CLI 使用）。
 
 ## MCP 工具与资源列表
 
