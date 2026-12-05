@@ -24,7 +24,7 @@
 
 **`agy-bus`** turns **Gemini Desktop (Task Mode)** into a **Gemini-First Tech Lead** backed by a **host-side background `agy` Worker** over an asynchronous SQLite (WAL) queue.
 
-> **Real-world benchmark ([`docs/benchmarks.md`](./docs/benchmarks.md)):** On a 3-round Python CLI + SQLite project (`mini-ledger`, same `gemini-4-neon-low` model, `agy 1.5.24`), direct `agy` used **1.34M** total tokens (134k net new), delegating all coding to `agy` used **1.52M** (153k net new), and **Gemini-First + `agy-bus`** cut `agy` usage to **141k** total (**34.8k** net new — **-89.5% total / -74.0% net new / -98.3% output**). Every finished task reports its own `token_usage` so you can verify the cost.
+> **Real-world benchmark ([`docs/benchmarks.md`](./docs/benchmarks.md)):** On a 3-round Python CLI + SQLite project (`mini-ledger`, same `gemini-4-neon-low` model, `agy 1.5.24`), direct `agy` used **1.34M** total tokens (31.8k output, 17 tests), the old plan-only MCP strategy used **1.52M** (40.3k output, 23 tests), and a **zero-Skill blind run of Gemini-First + `agy-bus`** cut `agy` usage to **642k** total (**-52.2% total / -81.2% output**) while delivering the **highest test coverage (27 tests, 0 retries)**. Every finished task reports its own `token_usage` so you can verify the cost.
 
 - **Gemini Desktop** reads code, plans, writes normal file edits directly via Connected Folders (`0` `agy` tokens), and dispatches host-only or parallel tasks to `agy-bus`.
 - **Background Worker (`agy-bus-worker`)** runs natively on macOS (`LaunchAgent`) with full access to your `PATH`, `.venv`, Git, SSH keys, `gh`, and `agy` login session.
@@ -111,11 +111,12 @@ Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, past
 
 ## MCP Tools & Resources
 
-`agy-bus-mcp` exposes **5 tools** and **1 resource**:
+`agy-bus-mcp` exposes **6 tools** and **1 resource**:
 
 | Type | Name | Description |
 | :--- | :--- | :--- |
-| Tool | `enqueue_task(...)` | Supports `preset` (`quick` / `plan` / `code` / `deep`) plus all `agy` CLI options; enqueues into SQLite and returns `task_id` & `log_path` immediately |
+| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12)` | Runs a deterministic shell command directly on the host Worker (`0` `agy` tokens, 1–5s; ideal for `pytest`, builds, `git commit/push`, `gh`) |
+| Tool | `enqueue_task(...)` | Supports `preset` (`quick` / `plan` / `code` / `deep`) plus all `agy` CLI options; enqueues an AI coding task for the background `agy` Worker |
 | Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Async non-blocking wait (`0..15s`); returns `status`, `elapsed_seconds`, `exit_code`, `summary`, `git_diff_stat`, `token_usage`, `denied_actions`, `conversation_id`, and live `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | Lists recent tasks (`1..200`) with elapsed duration and truncated prompt previews |
 | Tool | `cancel_task(task_id)` | Cancels `pending` tasks immediately or gracefully terminates `running` process trees |
@@ -174,6 +175,7 @@ agy-bus mcp                 # Run the stdio MCP server directly
 | `AGY_TASK_TIMEOUT` | `1800` | Default per-task timeout in seconds |
 | `AGY_NOTIFY` | `1` | macOS desktop notification on completion (`1` enabled; `0` to disable) |
 | `AGY_ALLOW_SKIP_PERMISSIONS` | `1` | Allows tasks to pass `skip_permissions=True` (`1` by default; set `0` to block) |
+| `AGY_ALLOW_HOST_COMMANDS` | `1` | Allows `run_host_command` direct shell execution on the Worker (`1` by default; set `0` to block) |
 | `AGY_CAPABILITIES_INTERVAL` | `600` | Refresh interval (seconds) for probing `agy --version`, `models`, `agents`, and `usage` |
 
 ## Troubleshooting
