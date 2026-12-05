@@ -23,14 +23,19 @@ You are the **Tech Lead & Architect**. The background `agy` Worker is your **aut
 
 ## 2. Choose the Right Execution Pattern
 
-### Pattern A: Plan-Then-Execute (Default for Risky Refactors / New Features)
-1. Enqueue a read-only exploration task with `preset="plan"` (or `mode="plan"`). Do **not** set `disable_slash_commands=True` on plan tasks — agy implements plan mode via slash-command expansion, and that flag silently disables it.
-2. Review the returned `summary` and `conversation_id` with the user (or validate against requirements).
-3. Resume the **exact same `conversation_id`** with `preset="code"` or `mode="accept-edits"` (`mode="auto"` only when the user explicitly wants unattended autonomous edits) to apply the approved plan without re-explaining the codebase.
+### Pattern A: Gemini Plans, agy Executes (Default)
+The point of `agy-bus` is to spend **your** Gemini Task quota on thinking and agy tokens only on execution.
+1. Read the relevant files yourself (Connected Folders / full file access) and work out the plan in this chat with the user.
+2. Send agy **one batched, precise change-set** per repo (`preset="code"`): exact files, exact changes, and the verification command. Several small tasks cost far more than one complete one.
+3. Use `preset="plan"` only when you cannot read the repo yourself. Do **not** set `disable_slash_commands=True` on plan tasks — agy implements plan mode via slash-command expansion, and that flag silently disables it.
+
+### Pattern A2: One Conversation per Repo (Biggest Token Saver)
+- Every **new** agy task pays a fixed ~26k input-token cost (agy's system prompt and tool list). A **resumed** conversation reuses agy's cache and costs only a few hundred new input tokens per turn (measured on agy 1.5.24).
+- So for every follow-up in the same repo (fix a failing test, adjust the change, next step of the plan), pass the latest `conversation_id` from `get_task_status` instead of starting a new task. Start a fresh conversation only for unrelated work.
 
 ### Pattern B: Parallel Multi-Repo Fan-Out
 - `agy-bus` automatically **serializes tasks in the same `cwd`** and **parallelizes tasks in different `cwd`s**.
-- When a feature spans multiple repos (e.g., `backend/` and `frontend/`), emit multiple `enqueue_task` calls in parallel, then poll them in parallel with `get_task_status(..., wait_seconds=15)` (`wait_seconds` is async and non-blocking, and is capped at 15 seconds).
+- When a feature spans multiple repos (e.g., `backend/` and `frontend/`), emit multiple `enqueue_task` calls in parallel, then poll them in parallel with `get_task_status(..., wait_seconds=12)` (`wait_seconds` is async and non-blocking, and is capped at 15 seconds).
 - If a task in `repo-a` needs read context from `repo-b`, pass `add_dirs=["/abs/path/to/repo-b"]`.
 
 ### Pattern C: Structured Code Audits (`json_schema`)
@@ -49,16 +54,16 @@ Never send vague 1-line prompts like `"fix the bug"`. Every `enqueue_task(prompt
 | Scenario | Recommended Parameters |
 | :--- | :--- |
 | Quick formatting, docs, commit message | `preset="quick"` (`accept-edits`, `timeout_seconds=180`) |
-| Read-only architecture / code audit | `preset="plan"` (`mode="plan"`) |
+| Read-only architecture / code audit (only when repo isn't locally readable or `json_schema` is needed) | `preset="plan"` (`mode="plan"`) |
 | Standard feature implementation | `preset="code"` (`mode="accept-edits"`, `use_sandbox=True`) |
-| Deep debugging or multi-file refactor | `preset="deep"` (`mode="accept-edits"`, or start with `preset="plan"` first) |
-| Follow-up fix in the same repo | Pass previous `conversation_id` (or `continue_latest=True` if no ID on hand) |
+| Deep debugging or multi-file refactor | `preset="deep"` (`mode="accept-edits"`; plan it in this chat first) |
+| Follow-up fix in the same repo | **Always** pass the previous `conversation_id` (or `continue_latest=True` if no ID on hand) |
 | Prompt must not expand `/` slash-commands or Skills | Set `disable_slash_commands=True` **only** when `mode` is not `plan`, and only if slash expansion would actually misread the prompt. Never enable this just because a path contains `/`. |
-| Unattended CI-like shell execution | Prefer `mode="auto"` + `use_sandbox=True`; only use `skip_permissions=True` if the user explicitly enabled `AGY_ALLOW_SKIP_PERMISSIONS=1` |
+| Unattended CI-like shell execution (running tests, builds, linters) | Pass `skip_permissions=True` with `use_sandbox=True` (in headless print mode, `mode="accept-edits"` only auto-approves file edits and auto-denies shell `command` tools; `mode="auto"` is not available on every account; `AGY_ALLOW_SKIP_PERMISSIONS` is enabled by default on the Worker). |
 
 ## 5. Live Progress, Verification, Cancellation & Recovery
 
-- **Async waiting**: Call `get_task_status(task_id, wait_seconds=15)` to avoid tight polling (`wait_seconds` is capped at 15; higher values are truncated).
+- **Async waiting**: Call `get_task_status(task_id, wait_seconds=12)` to avoid tight polling (`wait_seconds` is capped at 15; higher values are truncated).
 - **Inspecting live progress**: Logs stream to disk while `running`. Keep `include_log_tail=False` during normal polling, and set `include_log_tail=True, tail_lines=30` only when the user asks what a long-running task is currently doing.
 - **Reviewing edits**: Completed coding tasks inside Git repos automatically populate `git_diff_stat` in `get_task_status` so you can verify touched files immediately. Also check `token_usage` (this run's agy token cost) and `denied_actions` (tools agy skipped because permission was auto-denied — those edits did **not** happen).
 - **Cancelling stuck or wrong tasks**: `cancel_task(task_id)` works on **both `pending` and `running`** tasks (the Worker terminates the process group cleanly and marks the task `cancelled`).

@@ -20,7 +20,11 @@
 
 ---
 
+**Save your `agy` quota: let Gemini Desktop do the thinking, and let `agy` only do the typing.**
+
 **`agy-bus`** turns **Gemini Desktop (Task Mode)** into a high-level **Tech Lead & Architect** while delegating heavy coding, multi-repo edits, and long-running builds to a **host-side background `agy` Worker** over an asynchronous SQLite (WAL) queue.
+
+> **Where the savings come from:** reading code, planning, and reviewing run on your Gemini Desktop Task quota. `agy` only receives precise, batched change-sets. Follow-ups resume the same agy conversation: a new agy task costs ~26k input tokens of fixed overhead, while a resumed turn costs only a few hundred new input tokens (measured on agy 1.5.24). Every finished task reports its own `token_usage`, so you can see the cost.
 
 - **Gemini Desktop** decomposes requirements, plans safely, dispatches tasks across repositories, and reviews concise results.
 - **Background Worker (`agy-bus-worker`)** runs natively on macOS (`LaunchAgent`) with full access to your `PATH`, Git, SSH keys, and `agy` login session.
@@ -77,7 +81,7 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 - `--dir <path>` — Install into a custom directory (default: `~/.agy-bus`, or `AGY_BUS_INSTALL_DIR`)
 - `--no-service` — Sync dependencies and run tests without registering the macOS `LaunchAgent`
 - `--no-skill` — Skip syncing `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`
-- `--allow-skip-permissions` — Set `AGY_ALLOW_SKIP_PERMISSIONS=1` in the Worker service environment
+- `--allow-skip-permissions` — Explicitly write `AGY_ALLOW_SKIP_PERMISSIONS=1` in the Worker service environment (enabled by default)
 - `--uninstall` — Stop and remove the macOS `LaunchAgent` service
 
 </details>
@@ -135,9 +139,11 @@ Import [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SK
 | 14 | `settings` | `--settings <json_or_path>` | `""` | Ephemeral session-only settings JSON object or file path |
 | 15 | `project` | `--project <id_or_name>` | `""` | Antigravity project ID or name |
 | 16 | `remote_agent` | `--remote-agent` | `False` | Runs the conversation on remote agents |
-| 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | Requires `AGY_ALLOW_SKIP_PERMISSIONS=1` on the Worker (fails safely otherwise) |
+| 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | Allowed by default on the Worker (set `AGY_ALLOW_SKIP_PERMISSIONS=0` on the Worker to disable) |
 
 > **When not to use `agy-bus`:** directory listings, reading a README, and short Q&A should be handled in the Gemini Desktop Task chat itself — do not dispatch them to `agy` (those light tasks can burn tens of thousands of agy tokens). `preset="code"` and `preset="deep"` default to `mode="accept-edits"` (not `auto`). If `get_agy_capabilities()` reports `quota_low`, delay non-essential agy work.
+
+> **Response shape:** MCP responses omit empty fields (`None`, `""`, `[]`, `False`) to save tokens; numeric `0` (e.g. `exit_code`) is kept. Use `.get("effort")` rather than `["effort"]` — this is a breaking change for callers that indexed those keys directly.
 
 ## CLI Diagnostics & Environment Variables
 
@@ -164,7 +170,7 @@ agy-bus mcp                 # Run the stdio MCP server directly
 | `AGY_MAX_WORKERS` | `2` | Maximum concurrent `agy` subprocesses across distinct `cwd`s |
 | `AGY_TASK_TIMEOUT` | `1800` | Default per-task timeout in seconds |
 | `AGY_NOTIFY` | `1` | macOS desktop notification on completion (`1` enabled; `0` to disable) |
-| `AGY_ALLOW_SKIP_PERMISSIONS` | `0` | Must be set to `1` on the Worker to allow `skip_permissions=True` |
+| `AGY_ALLOW_SKIP_PERMISSIONS` | `1` | Allows tasks to pass `skip_permissions=True` (`1` by default; set `0` to block) |
 | `AGY_CAPABILITIES_INTERVAL` | `600` | Refresh interval (seconds) for probing `agy --version`, `models`, `agents`, and `usage` |
 
 ## Troubleshooting

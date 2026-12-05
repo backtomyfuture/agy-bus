@@ -28,7 +28,7 @@ Options / 选项:
   --no-service                 Skip installing/starting macOS LaunchAgent service
   --service                    Install and start macOS LaunchAgent service (enabled by default)
   --no-skill                   Skip syncing ~/.gemini/skills/agy-bus-orchestrator/SKILL.md
-  --allow-skip-permissions     Set AGY_ALLOW_SKIP_PERMISSIONS=1 in the background service environment
+  --allow-skip-permissions     Explicitly write AGY_ALLOW_SKIP_PERMISSIONS=1 into the service environment (already the Worker default; set 0 to disable)
   --uninstall, --uninstall-service
                                Stop and remove the macOS LaunchAgent service
   -h, --help                   Show this help message
