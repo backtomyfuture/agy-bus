@@ -38,26 +38,6 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 
-def _skill_source_path() -> Path:
-    return PROJECT_ROOT / "skills" / "agy-bus-orchestrator" / "SKILL.md"
-
-
-def _skill_dest_path() -> Path:
-    return Path.home() / ".gemini" / "skills" / "agy-bus-orchestrator" / "SKILL.md"
-
-
-def _sync_skill() -> tuple[bool, str]:
-    src = _skill_source_path()
-    dst = _skill_dest_path()
-    if not src.is_file():
-        return False, f"Source skill not found: {src}"
-    try:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        return True, str(dst)
-    except OSError as exc:
-        return False, str(exc)
-
 
 def _cmd_doctor(as_json: bool = False) -> int:
     bus_dir = db.get_bus_dir()
@@ -70,17 +50,6 @@ def _cmd_doctor(as_json: bool = False) -> int:
     mcp_path = str(venv_mcp) if venv_mcp.exists() else (shutil.which("agy-bus-mcp") or str(venv_mcp))
     cli_in_path = shutil.which("agy-bus")
 
-    skill_dst = _skill_dest_path()
-    skill_src = _skill_source_path()
-    skill_synced = False
-    if skill_dst.is_file():
-        if skill_src.is_file() and skill_dst.read_text(encoding="utf-8", errors="ignore") == skill_src.read_text(encoding="utf-8", errors="ignore"):
-            skill_status = f"SYNCED ({skill_dst})"
-            skill_synced = True
-        else:
-            skill_status = f"INSTALLED / OUTDATED ({skill_dst})"
-    else:
-        skill_status = "NOT INSTALLED (run `agy-bus update` or reinstall)"
 
     bus_size_bytes = _dir_size_bytes(bus_dir)
     bus_size = _format_bytes(bus_size_bytes)
@@ -109,8 +78,6 @@ def _cmd_doctor(as_json: bool = False) -> int:
             "agy_version": agy_version,
             "cli_in_path": cli_in_path,
             "mcp_command": mcp_path,
-            "skill_path": str(skill_dst),
-            "skill_synced": skill_synced,
             "worker_alive": worker_alive,
             "worker_pid": caps.get("worker_pid") if caps else None,
             "heartbeat_age_seconds": hb_age,
@@ -125,7 +92,6 @@ def _cmd_doctor(as_json: bool = False) -> int:
     print(f"SQLite DB      : {db_path} ({'OK' if db_path.is_file() else 'MISSING'})")
     print(f"agy CLI        : {agy_bin} ({agy_version if agy_ok else 'NOT FOUND / ERROR'})")
     print(f"agy-bus in PATH: {cli_in_path or 'NOT IN PATH (symlink ~/.local/bin/agy-bus)'}")
-    print(f"Orchestrator   : {skill_status}")
     if worker_alive:
         print(f"Worker status  : RUNNING (pid={caps.get('worker_pid')}, heartbeat {hb_age}s ago)")
     elif caps is not None:
@@ -218,7 +184,7 @@ def _cmd_restart() -> int:
     return proc.returncode
 
 
-def _cmd_update(no_restart: bool, no_skill: bool) -> int:
+def _cmd_update(no_restart: bool) -> int:
     git_bin = shutil.which("git")
     uv_bin = shutil.which("uv")
 
@@ -239,13 +205,6 @@ def _cmd_update(no_restart: bool, no_skill: bool) -> int:
     else:
         print("Warning: uv not found in PATH; skipping dependency sync.", file=sys.stderr)
 
-    if not no_skill:
-        ok, detail = _sync_skill()
-        if ok:
-            print(f"==> Synced orchestrator skill to {detail}")
-        else:
-            print(f"Warning: skill sync skipped ({detail})", file=sys.stderr)
-
     if not no_restart:
         return _cmd_restart()
     return 0
@@ -258,7 +217,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     sub = parser.add_subparsers(dest="command")
 
-    p_doctor = sub.add_parser("doctor", help="Check environment, agy CLI, SQLite DB, PATH, Skill, and Worker health.")
+    p_doctor = sub.add_parser("doctor", help="Check environment, agy CLI, SQLite DB, PATH, and Worker health.")
     p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
 
     p_status = sub.add_parser("status", help="Show Worker status and recent tasks.")
@@ -276,9 +235,8 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("restart", help="Restart the macOS LaunchAgent Worker service.")
 
-    p_update = sub.add_parser("update", help="Pull latest agy-bus, sync dependencies, update Skill, and restart Worker.")
+    p_update = sub.add_parser("update", help="Pull latest agy-bus, sync dependencies, and restart Worker.")
     p_update.add_argument("--no-restart", action="store_true", help="Skip restarting the background Worker.")
-    p_update.add_argument("--no-skill", action="store_true", help="Skip syncing ~/.gemini/skills/agy-bus-orchestrator.")
 
     sub.add_parser("worker", help="Run the background Worker in the foreground.")
     sub.add_parser("mcp", help="Run the stdio MCP server.")
@@ -295,7 +253,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "restart":
         sys.exit(_cmd_restart())
     elif args.command == "update":
-        sys.exit(_cmd_update(args.no_restart, args.no_skill))
+        sys.exit(_cmd_update(args.no_restart))
     elif args.command == "worker":
         worker.main()
     elif args.command == "mcp":

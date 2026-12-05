@@ -80,7 +80,6 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 
 - `--dir <path>` — Install into a custom directory (default: `~/.agy-bus`, or `AGY_BUS_INSTALL_DIR`)
 - `--no-service` — Sync dependencies and run tests without registering the macOS `LaunchAgent`
-- `--no-skill` — Skip syncing `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`
 - `--allow-skip-permissions` — Explicitly write `AGY_ALLOW_SKIP_PERMISSIONS=1` in the Worker service environment (enabled by default)
 - `--uninstall` — Stop and remove the macOS `LaunchAgent` service
 
@@ -100,7 +99,7 @@ Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, past
 > **Why point directly to `.venv/bin/agy-bus-mcp` instead of `uv run`?**
 > Skipping `uv` startup and cache directory lookups gives you **millisecond MCP handshakes** and works reliably even without Full File Access.
 >
-> **No separate Skill install required:** `agy-bus-mcp` delivers its core orchestration rules automatically through MCP `SERVER_INSTRUCTIONS`, so adding the Local MCP above is all you need. An optional extended playbook is still provided at [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md) (and auto-synced to `~/.gemini/skills/` for Gemini CLI).
+> **No separate Skill install required:** `agy-bus-mcp` delivers its core orchestration rules automatically through MCP `SERVER_INSTRUCTIONS`, so adding the Local MCP above is all you need. An optional extended playbook is still provided at [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md).
 
 ## MCP Tools & Resources
 
@@ -146,11 +145,11 @@ Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, past
 `agy-bus` ships a unified management CLI (`~/.agy-bus/.venv/bin/agy-bus`, symlinked to `~/.local/bin/agy-bus`):
 
 ```bash
-agy-bus doctor              # Verify Python, bus.db, agy CLI, PATH, Skill sync, and Worker heartbeat
+agy-bus doctor              # Verify Python, bus.db, agy CLI, PATH, and Worker heartbeat
 agy-bus status              # Show Worker ONLINE/OFFLINE status, recent tasks, and durations
 agy-bus logs [task_id]      # Tail Worker background logs or inspect a specific task log
 agy-bus restart             # Restart the background Worker OS service
-agy-bus update              # Pull latest code, sync deps & Skill, and restart Worker
+agy-bus update              # Pull latest code, sync deps, and restart Worker
 agy-bus clean [--dry-run]   # Prune old terminal tasks & logs (default: 14 days, keep >=50)
 agy-bus worker              # Run the background Worker in the foreground
 agy-bus mcp                 # Run the stdio MCP server directly

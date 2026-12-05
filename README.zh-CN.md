@@ -80,7 +80,6 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 
 - `--dir <path>` — 指定安装目录（默认：`~/.agy-bus`，或环境变量 `AGY_BUS_INSTALL_DIR`）
 - `--no-service` — 仅安装依赖并运行测试，不注册 macOS `LaunchAgent`
-- `--no-skill` — 跳过自动同步 `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`
 - `--allow-skip-permissions` — 在后台服务环境变量中显式写入 `AGY_ALLOW_SKIP_PERMISSIONS=1`（现已默认开启）
 - `--uninstall` — 停止并卸载 macOS `LaunchAgent` 服务
 
@@ -100,7 +99,7 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 > **为什么直接指向 `.venv/bin/agy-bus-mcp` 而不是用 `uv run`？**
 > 跳过 `uv` 启动与缓存目录读取可实现**毫秒级 MCP 握手**，无论是否勾选全盘文件访问都可稳定运行。
 >
-> **无需单独安装 Skill：** `agy-bus-mcp` 已通过 MCP `SERVER_INSTRUCTIONS` 自动内置核心编排规则，配完 Local MCP 即可开箱即用。如需进阶模板，仓库仍提供可选的 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md)（并自动同步至 `~/.gemini/skills/` 供 Gemini CLI 使用）。
+> **无需单独安装 Skill：** `agy-bus-mcp` 已通过 MCP `SERVER_INSTRUCTIONS` 自动内置核心编排规则，配完 Local MCP 即可开箱即用。如需进阶模板，仓库仍提供可选的 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md)。
 
 ## MCP 工具与资源列表
 
@@ -146,11 +145,11 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 `agy-bus` 提供统一命令行入口（`~/.agy-bus/.venv/bin/agy-bus`，并已软链至 `~/.local/bin/agy-bus`）：
 
 ```bash
-agy-bus doctor              # 一键体检：Python、bus.db、agy CLI、PATH、Skill 同步与 Worker 心跳
+agy-bus doctor              # 一键体检：Python、bus.db、agy CLI、PATH 与 Worker 心跳
 agy-bus status              # 查看 Worker ONLINE/OFFLINE 状态与近期任务队列及耗时
 agy-bus logs [task_id]      # 查看 Worker 后台日志或指定任务的实时日志
 agy-bus restart             # 一键重启后台 Worker 常驻服务
-agy-bus update              # 拉取最新代码、同步依赖与 Skill 并重启 Worker
+agy-bus update              # 拉取最新代码、同步依赖并重启 Worker
 agy-bus clean [--dry-run]   # 清理过期终态任务与日志（默认保留 14 天且至少 50 条）
 agy-bus worker              # 在前台直接启动后台 Worker（便于调试）
 agy-bus mcp                 # 直接运行 stdio MCP Server
