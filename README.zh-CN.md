@@ -24,7 +24,7 @@
 
 **`agy-bus`** 让 **Gemini 桌面客户端（Task 模式）** 成为 **Gemini 优先的 Tech Lead**，同时通过基于 SQLite (WAL) 的本地异步任务总线，将沙箱外宿主机命令、跨仓库并发改造与长耗时任务交给**宿主机后台 `agy` Worker** 执行。
 
-> **三组实测对比（详见 [`docs/benchmarks.md`](./docs/benchmarks.md)）：** 在同一 3 轮 Python CLI + SQLite 基准项目（`mini-ledger`，同为 `gemini-4-neon-low`、`agy 1.5.24`）上，纯 `agy` 全口径消耗 **134.3 万** token（净新算 13.4 万），“Gemini 规划 + 代码全外包给 `agy`” 消耗 **152.2 万**（净新算 15.3 万），而 **Gemini 优先写代码 + `agy-bus` 负责宿主机验证** 仅消耗 **14.1 万**（净新算 **3.48 万**——**总吞吐省 89.5% / 净新算省 74.0% / 输出省 98.3%**）。每个任务都会返回精确 `token_usage`，消耗一目了然。
+> **三组实测对比（详见 [`docs/benchmarks.md`](./docs/benchmarks.md)）：** 在同一 3 轮 Python CLI + SQLite 基准项目（`mini-ledger`，同为 `gemini-4-neon-low`、`agy 1.5.24`）上，纯 `agy` 全口径消耗 **134.3 万** token（输出 3.18 万，17 个测试），旧版“规划外包”策略消耗 **152.2 万**（输出 4.03 万，23 个测试），而 **零 Skill 新版 Gemini 优先 MCP 盲测** 将 `agy` 总消耗降至 **64.2 万**（**总吞吐 -52.2% / 输出 -81.2%**），同时交付了**最高测试覆盖（27 个测试，0 返工）**。每个任务都会返回精确 `token_usage`，消耗一目了然。
 
 - **Gemini 桌面客户端**：直接通过 Connected Folders 读代码、做规划、改常规代码文件（0 `agy` token），只在沙箱受限或需要并发/重型执行时派单给 `agy-bus`。
 - **后台并发 Worker（`agy-bus-worker`）**：作为 macOS 原生常驻服务（`LaunchAgent`）运行，完整继承本机 `PATH`、`.venv`、Git、SSH 密钥、`gh` 与 `agy` 登录态。
@@ -111,11 +111,12 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 
 ## MCP 工具与资源列表
 
-`agy-bus-mcp` 共暴露 **5 个工具** 与 **1 个资源**：
+`agy-bus-mcp` 共暴露 **6 个工具** 与 **1 个资源**：
 
 | 类型 | 名称 | 说明 |
 | :--- | :--- | :--- |
-| Tool | `enqueue_task(...)` | 支持 `preset`（`quick` / `plan` / `code` / `deep`）与完整 `agy` CLI 参数，毫秒级入队并返回 `task_id` 与 `log_path` |
+| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12)` | 直接在宿主机 Worker 运行确定性 shell 命令（**0 `agy` token**、1–5 秒返回，适合 `pytest`、构建、`git commit/push`、`gh`） |
+| Tool | `enqueue_task(...)` | 支持 `preset`（`quick` / `plan` / `code` / `deep`）与完整 `agy` CLI 参数，将 AI 编码/重构任务入队交给后台 `agy` Worker |
 | Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 异步非阻塞等待（`0..15s`），返回 `status`、`elapsed_seconds`、`exit_code`、`summary`、`git_diff_stat`、`token_usage`、`denied_actions`、`conversation_id` 与实时流式 `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | 列出最近任务（`1..200`）、耗时与 prompt 预览；支持按状态过滤 |
 | Tool | `cancel_task(task_id)` | 取消 `pending` 任务，或优雅终止正在 `running` 的任务进程树 |
@@ -174,6 +175,7 @@ agy-bus mcp                 # 直接运行 stdio MCP Server
 | `AGY_TASK_TIMEOUT` | `1800` | 单任务默认超时时间（秒） |
 | `AGY_NOTIFY` | `1` | 任务完成后发送 macOS 桌面通知（默认开启，`0` 关闭） |
 | `AGY_ALLOW_SKIP_PERMISSIONS` | `1` | 允许任务传入 `skip_permissions=True`（默认开启，设为 `0` 可禁用） |
+| `AGY_ALLOW_HOST_COMMANDS` | `1` | 允许通过 `run_host_command` 在宿主机直跑 shell 命令（默认开启，设为 `0` 可禁用） |
 | `AGY_CAPABILITIES_INTERVAL` | `600` | 刷新 `agy --version`、`models`、`agents` 与 `usage` 缓存的周期（秒） |
 
 ## 常见问题排查

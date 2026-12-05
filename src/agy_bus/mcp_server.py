@@ -33,7 +33,8 @@ agy-bus bridges this client with the local `agy` CLI through an asynchronous SQL
 Operating rules:
 1. Gemini-first to save agy quota:
    - Handle reading, planning, code review, and normal file edits yourself in this Gemini Task chat (Connected Folders) — 0 agy tokens.
-   - Dispatch to `agy-bus` only when you need host-side execution outside the sandbox (e.g. host Python/.venv/uv, builds, test suites, Docker, git push, gh, SSH), parallel multi-repo execution, or heavy long-running autonomous refactors.
+   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig).
+   - Use `enqueue_task` (spawns `agy` AI agent) only when you need autonomous multi-turn coding/debugging, cross-repo parallel refactors, or independent cross-check reviews. Batch commands into a single shell call when possible.
    - Call `get_agy_capabilities` first if you need to check Worker liveness, structured `models`/`agents`, or remaining `usage` quota. If `quota_low` is true or `quota_warnings` is non-empty, delay non-essential agy work or stay on a Gemini model with remaining quota.
    - Note: if a chosen `model` ID already encodes a tier suffix (e.g. `gemini-4-hydrogen-high`), leave `effort` empty.
 2. Enqueue self-contained prompts (goal, scope, constraints, verification command) via `enqueue_task`.
@@ -271,9 +272,9 @@ def enqueue_task(
     remote_agent: Annotated[bool, Field(description="[Advanced] Pass --remote-agent to run the conversation on remote agents.")] = False,
     skip_permissions: Annotated[bool, Field(description="[Advanced] Pass --dangerously-skip-permissions for headless shell/test commands (allowed by default on Worker; set AGY_ALLOW_SKIP_PERMISSIONS=0 on Worker to block).")] = False,
 ) -> dict[str, Any]:
-    """Enqueue a task for the host-side background `agy` Worker (async SQLite queue; same cwd serializes, different cwds run in parallel).
-    Rules (Gemini-first): handle reading, planning, and normal local file edits yourself first (0 agy tokens). Call this tool only when you need host-side execution outside the sandbox (.venv/Python/builds/tests/git push/gh/SSH), cross-repo parallelism, heavy refactors, or cross-checking.
-    Pass skip_permissions=True (keep use_sandbox=True) whenever running headless shell/test commands. Always reuse the previous conversation_id for follow-ups in the same repo to avoid the ~25k-token cold-start cost.
+    """Enqueue an AI coding task for the host-side `agy` CLI Worker (async SQLite queue; same cwd serializes, different cwds run in parallel).
+    Rules (Gemini-first): handle reading, planning, and normal local file edits yourself first (0 agy tokens). For deterministic host commands (pytest/.venv/Python/builds/git commit/push/gh), call `run_host_command` instead (0 agy tokens, 1-5s). Call `enqueue_task` only for autonomous multi-turn refactors, cross-repo parallel coding, or independent cross-checking.
+    Pass skip_permissions=True (keep use_sandbox=True) whenever agy must run shell/test commands, and batch verification into a single command. Always reuse the previous conversation_id for follow-ups in the same repo to avoid the ~25k-token cold-start cost.
     """
     effective_model = model.strip() if model and model.strip() else (_select_default_gemini_model() or "")
     effective_mode, effective_effort, effective_timeout = _resolve_preset(
@@ -340,6 +341,41 @@ def enqueue_task(
 
 @mcp.tool(
     structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+)
+async def run_host_command(
+    command: Annotated[str, Field(description="Single shell command line to execute directly on the host via /bin/bash -lc (e.g. '.venv/bin/pytest -q' or 'git push').")],
+    cwd: Annotated[str, Field(description="Absolute path to the target working directory (shares same-cwd mutex with agy tasks).")],
+    timeout_seconds: Annotated[int, Field(description="Per-command timeout in seconds (default 120).")] = 120,
+    wait_seconds: Annotated[int, Field(description="Async wait up to N seconds (0..15, default 12) to return finished output in one call.")] = 12,
+) -> dict[str, Any]:
+    """Run a deterministic shell command directly on the host Worker WITHOUT invoking the agy LLM (0 agy tokens, 1-5s).
+    Prefer this over `enqueue_task` for running tests (.venv/pytest/unittest), builds, linters, git commit/push, or gh CLI.
+    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-cwd serialization and live logs with agy tasks.
+    """
+    result = db.enqueue_task(
+        prompt=command,
+        cwd=cwd,
+        mode="accept-edits",
+        use_sandbox=False,
+        timeout_seconds=timeout_seconds if timeout_seconds > 0 else 120,
+        kind="shell",
+    )
+    logger.info("Enqueued host command %s (cwd=%s)", result["task_id"], result["cwd"])
+    safe_wait = max(0, min(int(wait_seconds), 15))
+    if safe_wait > 0:
+        return await get_task_status(result["task_id"], wait_seconds=safe_wait)
+    return {
+        "task_id": result["task_id"],
+        "kind": "shell",
+        "status": result["status"],
+        "log_path": result["log_path"],
+        "cwd": result["cwd"],
+    }
+
+
+@mcp.tool(
+    structured_output=False,
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
 async def get_task_status(
@@ -379,6 +415,7 @@ async def get_task_status(
     _add_optional_fields(
         response,
         {
+            "kind": task.get("kind") if task.get("kind") not in (None, "agy") else None,
             "exit_code": task["exit_code"],
             "elapsed_seconds": _compute_elapsed_seconds(task),
             "cancel_requested": task.get("cancel_requested", False),
@@ -462,6 +499,7 @@ def list_tasks(
         _add_optional_fields(
             item,
             {
+                "kind": t.get("kind") if t.get("kind") not in (None, "agy") else None,
                 "exit_code": t["exit_code"],
                 "elapsed_seconds": _compute_elapsed_seconds(t),
                 "conversation_id": t["conversation_id"],

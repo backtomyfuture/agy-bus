@@ -81,6 +81,7 @@ class WorkerConfig:
     task_timeout: int = DEFAULT_TASK_TIMEOUT
     notify: bool = True
     allow_skip_permissions: bool = True
+    allow_host_commands: bool = True
     capabilities_interval: float = DEFAULT_CAPABILITIES_INTERVAL
     heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL
     prune_interval: float = DEFAULT_PRUNE_INTERVAL
@@ -97,6 +98,7 @@ class WorkerConfig:
             task_timeout=max(1, int(os.environ.get("AGY_TASK_TIMEOUT", str(DEFAULT_TASK_TIMEOUT)))),
             notify=_env_bool("AGY_NOTIFY", default=True),
             allow_skip_permissions=_env_bool("AGY_ALLOW_SKIP_PERMISSIONS", default=True),
+            allow_host_commands=_env_bool("AGY_ALLOW_HOST_COMMANDS", default=True),
             capabilities_interval=max(
                 30.0,
                 float(os.environ.get("AGY_CAPABILITIES_INTERVAL", str(DEFAULT_CAPABILITIES_INTERVAL))),
@@ -114,6 +116,16 @@ def truncate_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
     suffix = "\n...[truncated; see log_path for full output]"
     budget = max(0, max_chars - len(suffix))
     return cleaned[:budget].rstrip() + suffix
+
+
+def truncate_tail_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+    """Keep the trailing output of shell commands (test results/tracebacks) within max_chars."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    prefix = "...[truncated; showing tail; see log_path for full output]\n"
+    budget = max(0, max_chars - len(prefix))
+    return prefix + cleaned[-budget:].lstrip()
 
 
 def _extract_conversation_id(obj: Any) -> str | None:
@@ -427,6 +439,20 @@ def build_agy_command(
     return cmd
 
 
+def build_shell_command(
+    task: dict[str, Any],
+    allow_host_commands: bool = True,
+) -> list[str]:
+    """Build a direct host-side shell command line without invoking the agy LLM."""
+    if not allow_host_commands:
+        raise PermissionError(
+            "Host shell commands are disabled on the Worker (AGY_ALLOW_HOST_COMMANDS=0). "
+            "Unset it or set AGY_ALLOW_HOST_COMMANDS=1 on the Worker to allow run_host_command."
+        )
+    shell_bin = "/bin/bash" if Path("/bin/bash").exists() else (shutil.which("bash") or "/bin/sh")
+    return [shell_bin, "-lc", task["prompt"]]
+
+
 def _probe_agy_subcommand(agy_bin: str, args: list[str], timeout: float = 8.0) -> str | None:
     """Run a read-only agy subcommand and return trimmed output, or None on failure."""
     try:
@@ -464,6 +490,7 @@ def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str,
         "max_workers": config.max_workers,
         "default_task_timeout": config.task_timeout,
         "allow_skip_permissions": config.allow_skip_permissions,
+        "allow_host_commands": config.allow_host_commands,
         "models": parse_models_output(models_out),
         "agents": parse_agents_output(agents_out),
         "usage": parse_usage_output(usage_out),
@@ -685,12 +712,19 @@ class AgyBusWorker:
                     pass
                 log_at_line_start = line.endswith("\n")
 
+        is_shell = (task.get("kind") or "agy") == "shell"
         try:
-            cmd = build_agy_command(
-                task,
-                self.config.agy_bin,
-                allow_skip_permissions=self.config.allow_skip_permissions,
-            )
+            if is_shell:
+                cmd = build_shell_command(
+                    task,
+                    allow_host_commands=self.config.allow_host_commands,
+                )
+            else:
+                cmd = build_agy_command(
+                    task,
+                    self.config.agy_bin,
+                    allow_skip_permissions=self.config.allow_skip_permissions,
+                )
             log_fh = self._open_log_file(log_path, task, cmd)
 
             if not Path(cwd).is_dir():
@@ -722,7 +756,10 @@ class AgyBusWorker:
                     try:
                         for line in pipe:
                             target.append(line)
-                            _append_log(f"{prefix}{line}" if prefix else format_stream_line(line))
+                            if prefix:
+                                _append_log(f"{prefix}{line}")
+                            else:
+                                _append_log(line if is_shell else format_stream_line(line))
                     finally:
                         try:
                             pipe.close()
@@ -760,40 +797,64 @@ class AgyBusWorker:
 
                 stdout = "".join(stdout_chunks)
                 stderr = "".join(stderr_chunks)
-                token_usage, denied_actions = parse_run_stats(stdout)
-
-                if cancelled_by_user:
-                    status = "cancelled"
-                    exit_code = proc.returncode if proc.returncode is not None else -15
-                    note = "Task cancelled by user while running."
-                    conv_id, partial = parse_agy_output(stdout, stderr)
-                    summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
-                elif timed_out:
-                    status = "failed"
-                    exit_code = 124
-                    note = f"Task timed out after {effective_timeout}s."
-                    conv_id, partial = parse_agy_output(stdout, stderr)
-                    summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
-                else:
-                    exit_code = proc.returncode
-                    conv_id, parsed_summary = parse_agy_output(stdout, stderr)
-                    if exit_code == 0:
-                        status = "done"
-                        summary = parsed_summary
-                        if denied_actions:
-                            # Headless agy cannot prompt for permission, so these tools were skipped.
-                            note = (
-                                f"agy auto-denied tool permission for: {', '.join(sorted(set(denied_actions)))}. "
-                                "Those actions did NOT run; allow them via settings permissions.allow "
-                                "or a different mode."
-                            )
-                            summary = truncate_summary(f"WARNING: {note}\n{parsed_summary}")
-                        if task.get("mode") != "plan":
-                            git_diff_stat = collect_git_diff_stat(cwd)
-                    else:
+                if is_shell:
+                    combined = stdout.strip()
+                    if stderr.strip():
+                        combined = f"{combined}\n[stderr]\n{stderr.strip()}" if combined else stderr.strip()
+                    shell_output = combined or "(no output)"
+                    if cancelled_by_user:
+                        status = "cancelled"
+                        exit_code = proc.returncode if proc.returncode is not None else -15
+                        note = "Command cancelled by user while running."
+                        summary = truncate_tail_summary(f"{note}\n{shell_output}")
+                    elif timed_out:
                         status = "failed"
-                        prefix = f"agy exited with code {exit_code}."
-                        summary = truncate_summary(f"{prefix}\n{parsed_summary}" if parsed_summary else prefix)
+                        exit_code = 124
+                        note = f"Command timed out after {effective_timeout}s."
+                        summary = truncate_tail_summary(f"{note}\n{shell_output}")
+                    else:
+                        exit_code = proc.returncode
+                        if exit_code == 0:
+                            status = "done"
+                            summary = truncate_tail_summary(shell_output)
+                        else:
+                            status = "failed"
+                            summary = truncate_tail_summary(f"Command exited with code {exit_code}.\n{shell_output}")
+                else:
+                    token_usage, denied_actions = parse_run_stats(stdout)
+
+                    if cancelled_by_user:
+                        status = "cancelled"
+                        exit_code = proc.returncode if proc.returncode is not None else -15
+                        note = "Task cancelled by user while running."
+                        conv_id, partial = parse_agy_output(stdout, stderr)
+                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                    elif timed_out:
+                        status = "failed"
+                        exit_code = 124
+                        note = f"Task timed out after {effective_timeout}s."
+                        conv_id, partial = parse_agy_output(stdout, stderr)
+                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
+                    else:
+                        exit_code = proc.returncode
+                        conv_id, parsed_summary = parse_agy_output(stdout, stderr)
+                        if exit_code == 0:
+                            status = "done"
+                            summary = parsed_summary
+                            if denied_actions:
+                                # Headless agy cannot prompt for permission, so these tools were skipped.
+                                note = (
+                                    f"agy auto-denied tool permission for: {', '.join(sorted(set(denied_actions)))}. "
+                                    "Those actions did NOT run; allow them via settings permissions.allow "
+                                    "or a different mode."
+                                )
+                                summary = truncate_summary(f"WARNING: {note}\n{parsed_summary}")
+                            if task.get("mode") != "plan":
+                                git_diff_stat = collect_git_diff_stat(cwd)
+                        else:
+                            status = "failed"
+                            prefix = f"agy exited with code {exit_code}."
+                            summary = truncate_summary(f"{prefix}\n{parsed_summary}" if parsed_summary else prefix)
         except PermissionError as exc:
             exit_code = -3
             note = str(exc)

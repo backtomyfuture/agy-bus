@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 510" width="960" height="510" role="img" aria-label="agy-bus A/B/C Benchmark Comparison">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 510" width="960" height="510" role="img" aria-label="agy-bus A/B/C Real-World Benchmark Comparison">
   <defs>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#090f1d" />
@@ -19,11 +19,11 @@
 
   <!-- Header -->
   <text x="32" y="42" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="20" font-weight="700">Real-World Benchmark: mini-ledger (3 Rounds)</text>
-  <text x="32" y="64" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Same Git baseline · Same agy model (gemini-4-neon-low) · agy 1.5.24 · Python 3.11+ stdlib CLI</text>
+  <text x="32" y="64" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Same Git baseline · Same agy model (gemini-4-neon-low) · agy 1.5.24 · Zero-Skill blind test</text>
 
   <!-- Top-right highlight pill -->
-  <rect x="650" y="24" width="278" height="32" rx="16" fill="#064e3b" stroke="#34d399" stroke-width="1" />
-  <text x="789" y="44" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Run C vs A: -89.5% Total · -74.0% Net New</text>
+  <rect x="646" y="24" width="282" height="32" rx="16" fill="#064e3b" stroke="#34d399" stroke-width="1" />
+  <text x="787" y="44" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Run C vs A: -52.2% Total · -81.2% Output</text>
 
   <!-- Main Bar Chart Card -->
   <rect x="28" y="84" width="904" height="224" rx="12" fill="#111c33" fill-opacity="0.88" stroke="#1e293b" stroke-width="1.2" />
@@ -44,10 +44,8 @@
 
   <!-- Run A row -->
   <text x="48" y="152" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Run A · Direct agy</text>
-  <text x="48" y="168" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">All planning, coding &amp; tests</text>
-  <!-- Track -->
+  <text x="48" y="168" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">All planning, coding &amp; tests (17 tests)</text>
   <rect x="250" y="140" width="512" height="28" rx="6" fill="#0b1222" />
-  <!-- Net new: 133,920 / 1.6M * 512 = 42.9px; Cache: 1,209,299 / 1.6M * 512 = 387.0px; Total = 429.8px -->
   <rect x="250" y="140" width="430" height="28" rx="6" fill="#334155" />
   <rect x="250" y="140" width="43" height="28" rx="6" fill="#38bdf8" />
   <rect x="287" y="140" width="6" height="28" fill="#38bdf8" />
@@ -55,29 +53,28 @@
   <text x="776" y="167" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">133.9k new · 1.21M cache</text>
 
   <!-- Run B row -->
-  <text x="48" y="206" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Run B · Plan + agy Codes</text>
-  <text x="48" y="222" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Old strategy (4 agy tasks)</text>
+  <text x="48" y="206" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Run B · Old MCP (Plan Only)</text>
+  <text x="48" y="222" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">agy wrote all code &amp; tests (23 tests)</text>
   <rect x="250" y="194" width="512" height="28" rx="6" fill="#0b1222" />
-  <!-- Net new: 152,995 / 1.6M * 512 = 49.0px; Cache: 1,369,092 / 1.6M * 512 = 438.1px; Total = 487.1px -->
   <rect x="250" y="194" width="487" height="28" rx="6" fill="#3730a3" />
   <rect x="250" y="194" width="49" height="28" rx="6" fill="#818cf8" />
   <rect x="293" y="194" width="6" height="28" fill="#818cf8" />
   <text x="776" y="206" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">1,522,087</text>
   <text x="776" y="221" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">153.0k new · 1.37M cache</text>
 
-  <!-- Run C row (highlighted) -->
+  <!-- Run C row (New MCP blind run, highlighted) -->
   <rect x="38" y="240" width="884" height="50" rx="8" fill="#064e3b" fill-opacity="0.32" stroke="#34d399" stroke-width="1" filter="url(#emeraldGlow)" />
-  <text x="48" y="261" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Run C · Gemini-First + agy-bus</text>
-  <text x="48" y="277" fill="#a7f3d0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Gemini codes · agy runs tests</text>
+  <text x="48" y="261" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Run C · Gemini-First MCP</text>
+  <text x="48" y="277" fill="#a7f3d0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Zero-Skill blind run (27 tests, #1)</text>
   <rect x="250" y="250" width="512" height="28" rx="6" fill="#0b1222" />
-  <!-- Net new: 34,795 / 1.6M * 512 = 11.1px; Cache: 105,881 / 1.6M * 512 = 33.9px; Total = 45.0px -->
-  <rect x="250" y="250" width="45" height="28" rx="6" fill="#065f46" />
-  <rect x="250" y="250" width="12" height="28" rx="4" fill="#34d399" />
-  <!-- Inline callout badge next to short green bar -->
-  <rect x="307" y="253" width="96" height="22" rx="11" fill="#059669" />
-  <text x="355" y="268" text-anchor="middle" fill="#ecfdf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-89.5% vs A</text>
-  <text x="776" y="262" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">140,676</text>
-  <text x="776" y="277" fill="#a7f3d0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">34.8k new · 105.9k cache</text>
+  <!-- Net new: 113,982 / 1.6M * 512 = 36.5px; Cache: 527,683 / 1.6M * 512 = 168.9px; Total = 205.3px -->
+  <rect x="250" y="250" width="205" height="28" rx="6" fill="#065f46" />
+  <rect x="250" y="250" width="37" height="28" rx="6" fill="#34d399" />
+  <rect x="281" y="250" width="6" height="28" fill="#34d399" />
+  <rect x="467" y="253" width="96" height="22" rx="11" fill="#059669" />
+  <text x="515" y="268" text-anchor="middle" fill="#ecfdf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-52.2% vs A</text>
+  <text x="776" y="262" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.5" font-weight="700">641,665</text>
+  <text x="776" y="277" fill="#a7f3d0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">114.0k new · 527.7k cache</text>
 
   <!-- X-axis labels -->
   <text x="250" y="303" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">0</text>
@@ -86,43 +83,41 @@
   <text x="730" y="303" text-anchor="middle" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">1.5M</text>
 
   <!-- Bottom 3 Metric Cards -->
-  <!-- Card 1: Net New Tokens -->
+  <!-- Card 1: Output Tokens -->
   <rect x="28" y="324" width="288" height="148" rx="12" fill="#111c33" fill-opacity="0.9" stroke="#1e293b" stroke-width="1.2" />
-  <text x="46" y="350" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">NET NEW AGY TOKENS</text>
-  <text x="46" y="384" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">34,795</text>
-  <rect x="150" y="365" width="84" height="22" rx="11" fill="#064e3b" stroke="#34d399" stroke-width="0.8" />
-  <text x="192" y="380" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-74.0% vs A</text>
+  <text x="46" y="350" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">AGY OUTPUT TOKENS</text>
+  <text x="46" y="384" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">5,974</text>
+  <rect x="136" y="365" width="84" height="22" rx="11" fill="#064e3b" stroke="#34d399" stroke-width="0.8" />
+  <text x="178" y="380" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-81.2% vs A</text>
   <line x1="46" y1="400" x2="298" y2="400" stroke="#1e293b" stroke-width="1" />
   <text x="46" y="422" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Run A (Direct agy)</text>
-  <text x="298" y="422" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">133,920</text>
-  <text x="46" y="444" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Run B (Plan + agy codes)</text>
-  <text x="298" y="444" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">152,995</text>
+  <text x="298" y="422" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">31,764</text>
+  <text x="46" y="444" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Run B (Old MCP)</text>
+  <text x="298" y="444" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">40,322</text>
 
-  <!-- Card 2: Output Tokens -->
+  <!-- Card 2: Cache Read & Time -->
   <rect x="336" y="324" width="288" height="148" rx="12" fill="#111c33" fill-opacity="0.9" stroke="#1e293b" stroke-width="1.2" />
-  <text x="354" y="350" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">AGY OUTPUT TOKENS</text>
-  <text x="354" y="384" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">554</text>
-  <rect x="424" y="365" width="84" height="22" rx="11" fill="#064e3b" stroke="#34d399" stroke-width="0.8" />
-  <text x="466" y="380" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-98.3% vs A</text>
+  <text x="354" y="350" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">AGY EXECUTION TIME</text>
+  <text x="354" y="384" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">266s</text>
+  <rect x="434" y="365" width="90" height="22" rx="11" fill="#0c4a6e" stroke="#38bdf8" stroke-width="0.8" />
+  <text x="479" y="380" text-anchor="middle" fill="#bae6fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700">-46% vs B</text>
   <line x1="354" y1="400" x2="606" y2="400" stroke="#1e293b" stroke-width="1" />
-  <text x="354" y="422" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Run A (Direct agy)</text>
-  <text x="606" y="422" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">31,764</text>
-  <text x="354" y="444" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Run B (Plan + agy codes)</text>
-  <text x="606" y="444" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">40,322</text>
+  <text x="354" y="422" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Run B (Old MCP)</text>
+  <text x="606" y="422" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">493.4s (8.2m)</text>
+  <text x="354" y="444" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Run C Cache Read</text>
+  <text x="606" y="444" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">527.7k (-56.4%)</text>
 
-  <!-- Card 3: Run C Resumed Efficiency -->
+  <!-- Card 3: Code & Test Quality -->
   <rect x="644" y="324" width="288" height="148" rx="12" fill="#111c33" fill-opacity="0.9" stroke="#1e293b" stroke-width="1.2" />
-  <text x="662" y="350" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">RUN C · PER-ROUND NET NEW</text>
-  <text x="662" y="384" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">115s</text>
-  <text x="734" y="381" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">total agy time (3/3 pass)</text>
+  <text x="662" y="350" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">DELIVERED TEST COVERAGE</text>
+  <text x="662" y="384" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" font-weight="700">27 tests</text>
+  <text x="790" y="381" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">5 files · 0 retries</text>
   <line x1="662" y1="400" x2="914" y2="400" stroke="#1e293b" stroke-width="1" />
-  <text x="662" y="418" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">Round 1 (new conversation)</text>
-  <text x="914" y="418" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">25,030</text>
-  <text x="662" y="438" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">Round 2 (resumed conv_id)</text>
-  <text x="914" y="438" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">5,056</text>
-  <text x="662" y="458" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">Round 3 (resumed conv_id)</text>
-  <text x="914" y="458" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="600">4,709</text>
+  <text x="662" y="422" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Run A (Direct agy)</text>
+  <text x="914" y="422" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">17 tests (1 file)</text>
+  <text x="662" y="444" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">Run B (Old MCP)</text>
+  <text x="914" y="444" text-anchor="end" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">23 tests (5 files)</text>
 
   <!-- Footer -->
-  <text x="480" y="495" text-anchor="middle" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Gemini Desktop handles reading, planning &amp; normal file edits (0 agy tokens) · agy-bus runs host-side tests, git push, gh &amp; parallel repos</text>
+  <text x="480" y="495" text-anchor="middle" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Run C ran in a fresh Gemini Desktop chat with zero Skills installed — Gemini-first rules triggered purely via MCP tool descriptions</text>
 </svg>

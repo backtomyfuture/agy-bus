@@ -16,6 +16,7 @@ from typing import Any, Iterable, Iterator
 VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled")
 VALID_MODES = ("accept-edits", "auto", "plan")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+VALID_KINDS = ("agy", "shell")
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[Path] = set()
@@ -144,6 +145,7 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("git_diff_stat", "TEXT"),
         ("token_usage", "TEXT"),
         ("denied_actions", "TEXT"),
+        ("kind", "TEXT NOT NULL DEFAULT 'agy'"),
     )
     for col, col_type in migrations:
         if col not in existing:
@@ -172,6 +174,7 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                 """
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL DEFAULT 'agy',
                     prompt TEXT NOT NULL,
                     cwd TEXT NOT NULL,
                     mode TEXT NOT NULL DEFAULT 'accept-edits',
@@ -219,6 +222,7 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
+    data["kind"] = data.get("kind") or "agy"
     data["use_sandbox"] = bool(data["use_sandbox"])
     data["continue_latest"] = bool(data.get("continue_latest", 0))
     data["disable_slash_commands"] = bool(data.get("disable_slash_commands", 0))
@@ -284,9 +288,12 @@ def enqueue_task(
     project: str | None = None,
     remote_agent: bool = False,
     skip_permissions: bool = False,
+    kind: str = "agy",
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate inputs and enqueue a new pending task."""
+    if kind not in VALID_KINDS:
+        raise ValueError(f"kind must be one of {VALID_KINDS}, got: {kind!r}")
     if not prompt or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
     if not cwd or not cwd.strip():
@@ -328,7 +335,7 @@ def enqueue_task(
             conn.execute(
                 """
                 INSERT INTO tasks (
-                    id, prompt, cwd, mode, use_sandbox, conversation_id,
+                    id, kind, prompt, cwd, mode, use_sandbox, conversation_id,
                     model, effort, agent, add_dirs,
                     json_schema, continue_latest, timeout_seconds,
                     disable_slash_commands, settings, project,
@@ -337,7 +344,7 @@ def enqueue_task(
                     started_at, pid, cancel_requested, git_diff_stat,
                     created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?,
@@ -349,6 +356,7 @@ def enqueue_task(
                 """,
                 (
                     task_id,
+                    kind,
                     prompt,
                     normalized_cwd,
                     mode,
@@ -378,6 +386,7 @@ def enqueue_task(
 
     return {
         "task_id": task_id,
+        "kind": kind,
         "status": "pending",
         "log_path": log_path,
         "cwd": normalized_cwd,

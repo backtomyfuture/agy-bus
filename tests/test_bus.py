@@ -653,6 +653,7 @@ def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
         assert tool_names == {
             "enqueue_task",
+            "run_host_command",
             "get_task_status",
             "list_tasks",
             "cancel_task",
@@ -660,6 +661,7 @@ def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
         }
         enq_tool = next(t for t in tools_resp["result"]["tools"] if t["name"] == "enqueue_task")
         assert "Gemini-first" in enq_tool["description"]
+        assert "run_host_command" in enq_tool["description"]
         assert "skip_permissions=True" in enq_tool["description"]
         assert "conversation_id" in enq_tool["description"]
     finally:
@@ -1074,6 +1076,69 @@ def test_importing_mcp_server_does_not_write_live_log(tmp_path: Path) -> None:
     )
     subprocess.run([sys.executable, "-c", script], env=monkey_env, check=True)
     assert (bus_dir / "logs" / "mcp_server.log").is_file()
+
+
+def test_run_host_command_and_disable_guard(
+    tmp_path: Path,
+    mock_agy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agy_bus.worker import build_shell_command
+
+    bus_dir = tmp_path / "bus_shell"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+
+    monkeypatch.delenv("AGY_ALLOW_HOST_COMMANDS", raising=False)
+    assert WorkerConfig.from_env().allow_host_commands is True
+    monkeypatch.setenv("AGY_ALLOW_HOST_COMMANDS", "0")
+    assert WorkerConfig.from_env().allow_host_commands is False
+
+    with pytest.raises(PermissionError, match="AGY_ALLOW_HOST_COMMANDS"):
+        build_shell_command({"prompt": "echo hi"}, allow_host_commands=False)
+
+    worker = AgyBusWorker(
+        WorkerConfig(
+            bus_dir=bus_dir,
+            agy_bin=str(mock_agy),
+            poll_interval=0.05,
+            max_workers=1,
+            task_timeout=10,
+            notify=False,
+            allow_host_commands=True,
+        )
+    )
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        ok_res = asyncio.run(
+            mcp_server.run_host_command(
+                command="echo host-ok-123",
+                cwd=str(repo),
+                wait_seconds=5,
+            )
+        )
+        assert ok_res["status"] == "done"
+        assert ok_res["exit_code"] == 0
+        assert ok_res["kind"] == "shell"
+        assert "host-ok-123" in ok_res["summary"]
+        assert "token_usage" not in ok_res
+        assert "conversation_id" not in ok_res
+
+        fail_res = asyncio.run(
+            mcp_server.run_host_command(
+                command="echo boom >&2 && exit 3",
+                cwd=str(repo),
+                wait_seconds=5,
+            )
+        )
+        assert fail_res["status"] == "failed"
+        assert fail_res["exit_code"] == 3
+        assert "boom" in fail_res["summary"]
+    finally:
+        worker.stop()
+        thread.join(timeout=5)
 
 
 def test_version_matches_pyproject() -> None:
