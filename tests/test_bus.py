@@ -796,9 +796,6 @@ def test_cli_doctor_json_output(
     monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.setattr(cli.worker, "_default_agy_bin", lambda: str(mock_agy))
 
-    synced, _ = cli._sync_skill()
-    assert synced is True
-
     exit_code = cli._cmd_doctor(as_json=True)
     assert exit_code == 0
 
@@ -808,7 +805,7 @@ def test_cli_doctor_json_output(
     assert payload["agy_version"] == "agy 1.5.23-mock"
     assert payload["db_ok"] is True
     assert isinstance(payload["mcp_command"], str) and "agy-bus-mcp" in payload["mcp_command"]
-    assert payload["skill_synced"] is True
+    assert "skill_synced" not in payload
 
 
 def test_init_db_idempotent_cache_and_reinit_on_delete(
