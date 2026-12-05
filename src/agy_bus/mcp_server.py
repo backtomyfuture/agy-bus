@@ -31,9 +31,10 @@ from agy_bus import db, worker as worker_mod
 SERVER_INSTRUCTIONS = """\
 agy-bus bridges this client with the local `agy` CLI through an asynchronous SQLite task queue.
 Operating rules:
-1. Call `get_agy_capabilities` first if you need to check Worker liveness, structured `models`/`agents`, or remaining `usage` quota.
-   - Do NOT dispatch trivial work to agy: directory listings, reading a README, or short Q&A. Handle those yourself in this Gemini Task chat to save agy tokens.
-   - If `quota_low` is true or `quota_warnings` is non-empty, delay non-essential agy work or switch to a Gemini model with remaining quota.
+1. Gemini-first to save agy quota:
+   - Handle reading, planning, code review, and normal file edits yourself in this Gemini Task chat (Connected Folders) — 0 agy tokens.
+   - Dispatch to `agy-bus` only when you need host-side execution outside the sandbox (e.g. host Python/.venv/uv, builds, test suites, Docker, git push, gh, SSH), parallel multi-repo execution, or heavy long-running autonomous refactors.
+   - Call `get_agy_capabilities` first if you need to check Worker liveness, structured `models`/`agents`, or remaining `usage` quota. If `quota_low` is true or `quota_warnings` is non-empty, delay non-essential agy work or stay on a Gemini model with remaining quota.
    - Note: if a chosen `model` ID already encodes a tier suffix (e.g. `gemini-4-hydrogen-high`), leave `effort` empty.
 2. Enqueue self-contained prompts (goal, scope, constraints, verification command) via `enqueue_task`.
    - You can pass `preset` ('quick', 'plan', 'code', 'deep') for sensible defaults; explicit `mode`/`effort`/`timeout_seconds` override the preset.
@@ -42,8 +43,7 @@ Operating rules:
    - When `model` is omitted, a Gemini model is selected from the Worker capabilities cache so third-party (Claude/GPT) quota is not used by default.
    - Do not set `disable_slash_commands=True` merely because the prompt contains `/` paths — that flag disables agy plan mode.
    - Tasks in different `cwd`s run in parallel; tasks in the same `cwd` serialize automatically.
-   - Plan in this chat, not in agy: read the repo yourself (Connected Folders) and send agy one precise, batched change-set. Use `preset="plan"` only when you cannot read the repo yourself.
-   - Every new agy task pays a ~26k-token fixed cost; resuming a `conversation_id` costs only a few hundred new input tokens. Reuse the latest `conversation_id` for follow-ups in the same repo.
+   - Every new agy task pays a ~25k-token fixed cost; resuming a `conversation_id` reuses agy's cache and cuts new input tokens dramatically. Always reuse the latest `conversation_id` for follow-ups in the same repo.
 3. Poll with `get_task_status(task_id, wait_seconds=12)` — waiting is async and non-blocking across parallel calls (capped at 15s to stay safely under client MCP timeouts).
    - Completed coding tasks in Git repos automatically include `git_diff_stat` for quick review.
    - Finished tasks also include `token_usage` (this run) and `denied_actions` when agy reports them.
