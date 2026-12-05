@@ -20,15 +20,23 @@
 
 ---
 
-**Save your `agy` quota: let Gemini Desktop do the thinking, and let `agy` only do the typing.**
+**Save your `agy` quota: let Gemini Desktop do everything it can locally, and call `agy` only when you need host execution, parallel repos, or heavy autonomous refactors.**
 
-**`agy-bus`** turns **Gemini Desktop (Task Mode)** into a high-level **Tech Lead & Architect** while delegating heavy coding, multi-repo edits, and long-running builds to a **host-side background `agy` Worker** over an asynchronous SQLite (WAL) queue.
+**`agy-bus`** turns **Gemini Desktop (Task Mode)** into a **Gemini-First Tech Lead** backed by a **host-side background `agy` Worker** over an asynchronous SQLite (WAL) queue.
 
-> **Where the savings come from:** reading code, planning, and reviewing run on your Gemini Desktop Task quota. `agy` only receives precise, batched change-sets. Follow-ups resume the same agy conversation: a new agy task costs ~26k input tokens of fixed overhead, while a resumed turn costs only a few hundred new input tokens (measured on agy 1.5.24). Every finished task reports its own `token_usage`, so you can see the cost.
+> **Real-world benchmark ([`docs/benchmarks.md`](./docs/benchmarks.md)):** On a 3-round Python CLI + SQLite project (`mini-ledger`, same `gemini-4-neon-low` model, `agy 1.5.24`), direct `agy` used **1.34M** total tokens (134k net new), delegating all coding to `agy` used **1.52M** (153k net new), and **Gemini-First + `agy-bus`** cut `agy` usage to **141k** total (**34.8k** net new — **-89.5% total / -74.0% net new / -98.3% output**). Every finished task reports its own `token_usage` so you can verify the cost.
 
-- **Gemini Desktop** decomposes requirements, plans safely, dispatches tasks across repositories, and reviews concise results.
-- **Background Worker (`agy-bus-worker`)** runs natively on macOS (`LaunchAgent`) with full access to your `PATH`, Git, SSH keys, and `agy` login session.
+- **Gemini Desktop** reads code, plans, writes normal file edits directly via Connected Folders (`0` `agy` tokens), and dispatches host-only or parallel tasks to `agy-bus`.
+- **Background Worker (`agy-bus-worker`)** runs natively on macOS (`LaunchAgent`) with full access to your `PATH`, `.venv`, Git, SSH keys, `gh`, and `agy` login session.
 - **Strict Sandbox Boundary**: `agy-bus-mcp` only touches `.agy_bus/bus.db`, `.agy_bus/capabilities.json`, and `.agy_bus/logs/`—it **never** spawns `agy` inside the MCP sandbox.
+
+## Real-World Benchmark
+
+<div align="center">
+  <img src="assets/benchmark.svg" alt="agy-bus A/B/C Benchmark Comparison" width="100%" />
+  <br />
+  <sub>Controlled 3-round <code>mini-ledger</code> benchmark (same Git baseline &amp; <code>gemini-4-neon-low</code> model) — see <a href="./docs/benchmarks.md"><code>docs/benchmarks.md</code></a> for full data &amp; methodology.</sub>
+</div>
 
 ## Live Demo
 

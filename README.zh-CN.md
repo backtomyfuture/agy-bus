@@ -20,15 +20,23 @@
 
 ---
 
-**省下 `agy` 额度：让 Gemini 桌面客户端负责思考，`agy` 只负责动手。**
+**省下 `agy` 额度：能用 Gemini 桌面客户端直接干的就自己干，只在需要宿主机环境、多仓并发或重型重构时才调 `agy`。**
 
-**`agy-bus`** 让 **Gemini 桌面客户端（Task 模式）** 专注于高层次的 **Tech Lead 与架构规划**，同时通过基于 SQLite (WAL) 的本地异步任务总线，将重度编码、跨仓库并发改造与长耗时构建任务交给**宿主机后台 `agy` Worker** 执行。
+**`agy-bus`** 让 **Gemini 桌面客户端（Task 模式）** 成为 **Gemini 优先的 Tech Lead**，同时通过基于 SQLite (WAL) 的本地异步任务总线，将沙箱外宿主机命令、跨仓库并发改造与长耗时任务交给**宿主机后台 `agy` Worker** 执行。
 
-> **省在哪里：** 读代码、做方案、审结果都消耗 Gemini 桌面客户端的 Task 额度；`agy` 只接收精确、批量的改动任务。后续追问会续用同一个 agy 会话：新开一个 agy 任务固定开销约 2.6 万 input token，续用会话每轮只新增几百 input token（agy 1.5.24 实测）。每个完成的任务都会返回本次 `token_usage`，消耗一目了然。
+> **三组实测对比（详见 [`docs/benchmarks.md`](./docs/benchmarks.md)）：** 在同一 3 轮 Python CLI + SQLite 基准项目（`mini-ledger`，同为 `gemini-4-neon-low`、`agy 1.5.24`）上，纯 `agy` 全口径消耗 **134.3 万** token（净新算 13.4 万），“Gemini 规划 + 代码全外包给 `agy`” 消耗 **152.2 万**（净新算 15.3 万），而 **Gemini 优先写代码 + `agy-bus` 负责宿主机验证** 仅消耗 **14.1 万**（净新算 **3.48 万**——**总吞吐省 89.5% / 净新算省 74.0% / 输出省 98.3%**）。每个任务都会返回精确 `token_usage`，消耗一目了然。
 
-- **Gemini 桌面客户端**：负责需求拆解、只读规划、多仓库并发派单与结果验收。
-- **后台并发 Worker（`agy-bus-worker`）**：作为 macOS 原生常驻服务（`LaunchAgent`）运行，完整继承本机 `PATH`、Git、SSH 密钥与 `agy` 登录态。
+- **Gemini 桌面客户端**：直接通过 Connected Folders 读代码、做规划、改常规代码文件（0 `agy` token），只在沙箱受限或需要并发/重型执行时派单给 `agy-bus`。
+- **后台并发 Worker（`agy-bus-worker`）**：作为 macOS 原生常驻服务（`LaunchAgent`）运行，完整继承本机 `PATH`、`.venv`、Git、SSH 密钥、`gh` 与 `agy` 登录态。
 - **严格隔离边界**：`agy-bus-mcp` 只读写 `.agy_bus/bus.db`、`.agy_bus/capabilities.json` 与 `.agy_bus/logs/`，绝不在受限的 Local MCP 沙箱内直接拉起 `agy`。
+
+## 实测对比
+
+<div align="center">
+  <img src="assets/benchmark.svg" alt="agy-bus 三组实测对比图" width="100%" />
+  <br />
+  <sub>同一基线与同一 <code>gemini-4-neon-low</code> 模型下的 3 轮 <code>mini-ledger</code> 实测 — 完整数据与评测方法见 <a href="./docs/benchmarks.md"><code>docs/benchmarks.md</code></a>。</sub>
+</div>
 
 ## 实时工作流演示
 
