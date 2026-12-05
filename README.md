@@ -20,15 +20,15 @@
 
 ---
 
-**Save your `agy` quota: let Gemini Desktop do everything it can locally, and call `agy` only when you need host execution, parallel repos, or heavy autonomous refactors.**
+**3-Tier Execution Ladder: Gemini edits locally (L1), `run_host_command` runs host tests & git at 0 `agy` tokens (L2), and `enqueue_task` saves `agy` for cross-model reviews, parallel repos, and heavy refactors (L3).**
 
-**`agy-bus`** turns **Gemini Desktop (Task Mode)** into a **Gemini-First Tech Lead** backed by a **host-side background `agy` Worker** over an asynchronous SQLite (WAL) queue.
+**`agy-bus`** turns **Gemini Desktop (Task Mode)** into a **Gemini-First Tech Lead** backed by a **host-side background Worker** over an asynchronous SQLite (WAL) queue.
 
-> **Real-world benchmark ([`docs/benchmarks.md`](./docs/benchmarks.md)):** On a 3-round Python CLI + SQLite project (`mini-ledger`, same `gemini-4-neon-low` model, `agy 1.5.24`), direct `agy` used **1.34M** total tokens (31.8k output, 17 tests), the old plan-only MCP strategy used **1.52M** (40.3k output, 23 tests), and a **zero-Skill blind run of Gemini-First + `agy-bus`** cut `agy` usage to **642k** total (**-52.2% total / -81.2% output**) while delivering the **highest test coverage (27 tests, 0 retries)**. Every finished task reports its own `token_usage` so you can verify the cost.
+> **Real-world 4-stage benchmark ([`docs/benchmarks.md`](./docs/benchmarks.md)):** On a 3-round Python CLI + SQLite project (`mini-ledger`, same `gemini-4-neon-low` model, `agy 1.5.24`), direct `agy` used **1.34M** tokens (17 tests), the old plan-only MCP strategy used **1.52M** (23 tests), Gemini-First MCP cut usage to **642k** (27 tests), and **Gemini-First + `run_host_command`** completed all 3 rounds in **2.5s of host execution at 0 `agy` tokens** while delivering **35 tests (#1 coverage)**.
 
-- **Gemini Desktop** reads code, plans, writes normal file edits directly via Connected Folders (`0` `agy` tokens), and dispatches host-only or parallel tasks to `agy-bus`.
-- **Background Worker (`agy-bus-worker`)** runs natively on macOS (`LaunchAgent`) with full access to your `PATH`, `.venv`, Git, SSH keys, `gh`, and `agy` login session.
-- **Strict Sandbox Boundary**: `agy-bus-mcp` only touches `.agy_bus/bus.db`, `.agy_bus/capabilities.json`, and `.agy_bus/logs/`—it **never** spawns `agy` inside the MCP sandbox.
+- **L1 · Gemini Desktop** reads code, plans, and edits normal files directly via Connected Folders (`0` `agy` tokens).
+- **L2 · `run_host_command`** executes deterministic host commands (`.venv/pytest`, builds, `git commit/push`, `gh`, SSH) in 1–5s at **`0` `agy` tokens** with full host `PATH`, `~/.gitconfig`, and Keychain.
+- **L3 · `enqueue_task` (`agy` Worker)** handles cross-model reviews (e.g. Claude Opus/Sonnet), true multi-repo parallel coding, and heavy isolated refactors—while `agy-bus-mcp` stays strictly inside the sandbox touching only `.agy_bus/`.
 
 ## Real-World Benchmark
 

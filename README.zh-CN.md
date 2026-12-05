@@ -20,15 +20,15 @@
 
 ---
 
-**省下 `agy` 额度：能用 Gemini 桌面客户端直接干的就自己干，只在需要宿主机环境、多仓并发或重型重构时才调 `agy`。**
+**三层执行阶梯：常规代码由 Gemini 本地直接改（L1），确定性测试与 Git 走 `run_host_command` 零 token 秒跑（L2），把 `agy` 留给跨模型审查、多仓并发和重型重构（L3）。**
 
-**`agy-bus`** 让 **Gemini 桌面客户端（Task 模式）** 成为 **Gemini 优先的 Tech Lead**，同时通过基于 SQLite (WAL) 的本地异步任务总线，将沙箱外宿主机命令、跨仓库并发改造与长耗时任务交给**宿主机后台 `agy` Worker** 执行。
+**`agy-bus`** 让 **Gemini 桌面客户端（Task 模式）** 成为 **Gemini 优先的 Tech Lead**，通过基于 SQLite (WAL) 的本地异步任务总线，将宿主机命令与重型 AI 代理执行解耦交给**宿主机后台 Worker**。
 
-> **三组实测对比（详见 [`docs/benchmarks.md`](./docs/benchmarks.md)）：** 在同一 3 轮 Python CLI + SQLite 基准项目（`mini-ledger`，同为 `gemini-4-neon-low`、`agy 1.5.24`）上，纯 `agy` 全口径消耗 **134.3 万** token（输出 3.18 万，17 个测试），旧版“规划外包”策略消耗 **152.2 万**（输出 4.03 万，23 个测试），而 **零 Skill 新版 Gemini 优先 MCP 盲测** 将 `agy` 总消耗降至 **64.2 万**（**总吞吐 -52.2% / 输出 -81.2%**），同时交付了**最高测试覆盖（27 个测试，0 返工）**。每个任务都会返回精确 `token_usage`，消耗一目了然。
+> **四阶段实测对比（详见 [`docs/benchmarks.md`](./docs/benchmarks.md)）：** 在同一 3 轮 Python CLI + SQLite 基准项目（`mini-ledger`，同为 `gemini-4-neon-low`、`agy 1.5.24`）上，纯 `agy` 消耗 **134.3 万** token（17 个测试），旧版规划外包 MCP 消耗 **152.2 万**（23 个测试），Gemini 优先 MCP 降至 **64.2 万**（27 个测试），而 **Gemini 优先 + `run_host_command`** 仅用 **2.5 秒宿主机执行、0 `agy` token** 完成全部 3 轮，并交付了**最高的 35 个测试覆盖**。
 
-- **Gemini 桌面客户端**：直接通过 Connected Folders 读代码、做规划、改常规代码文件（0 `agy` token），只在沙箱受限或需要并发/重型执行时派单给 `agy-bus`。
-- **后台并发 Worker（`agy-bus-worker`）**：作为 macOS 原生常驻服务（`LaunchAgent`）运行，完整继承本机 `PATH`、`.venv`、Git、SSH 密钥、`gh` 与 `agy` 登录态。
-- **严格隔离边界**：`agy-bus-mcp` 只读写 `.agy_bus/bus.db`、`.agy_bus/capabilities.json` 与 `.agy_bus/logs/`，绝不在受限的 Local MCP 沙箱内直接拉起 `agy`。
+- **L1 · Gemini 桌面客户端**：直接通过 Connected Folders 读代码、做规划、改常规代码文件（0 `agy` token）。
+- **L2 · `run_host_command`**：在宿主机直跑确定性命令（`.venv/pytest`、构建、`git commit/push`、`gh`、SSH），1–5 秒返回、**0 `agy` token**，完整继承 `PATH`、`~/.gitconfig` 与钥匙串。
+- **L3 · `enqueue_task`（`agy` Worker）**：专攻跨模型交叉审查（如切 Claude 审代码）、多仓库真正并发改造与超大仓库隔离重构；`agy-bus-mcp` 始终严守沙箱边界，仅读写 `.agy_bus/`。
 
 ## 实测对比
 
