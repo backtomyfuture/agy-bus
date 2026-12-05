@@ -409,6 +409,21 @@ def test_mcp_tools_direct_and_log_tail(tmp_path: Path, monkeypatch: pytest.Monke
     assert enq["status"] == "pending"
     assert enq["mode"] == "plan"
     assert enq["use_sandbox"] is False
+    for omitted in (
+        "preset",
+        "conversation_id",
+        "continue_latest",
+        "effort",
+        "agent",
+        "add_dirs",
+        "json_schema",
+        "timeout_seconds",
+        "disable_slash_commands",
+        "project",
+        "remote_agent",
+        "skip_permissions",
+    ):
+        assert omitted not in enq
 
     Path(enq["log_path"]).write_text("line1\nline2\nline3\n", encoding="utf-8")
 
@@ -416,6 +431,26 @@ def test_mcp_tools_direct_and_log_tail(tmp_path: Path, monkeypatch: pytest.Monke
     assert st_no_tail["found"] is True
     assert "log_tail" not in st_no_tail
     assert "hint" in st_no_tail
+    for omitted in (
+        "exit_code",
+        "elapsed_seconds",
+        "cancel_requested",
+        "summary",
+        "git_diff_stat",
+        "token_usage",
+        "denied_actions",
+        "conversation_id",
+        "effort",
+        "agent",
+        "add_dirs",
+        "json_schema",
+        "continue_latest",
+        "timeout_seconds",
+        "project",
+        "remote_agent",
+        "started_at",
+    ):
+        assert omitted not in st_no_tail
 
     st_tail = asyncio.run(mcp_server.get_task_status(enq["task_id"], include_log_tail=True, tail_lines=2))
     assert st_tail["log_tail"] == "line2\nline3\n"
@@ -424,9 +459,13 @@ def test_mcp_tools_direct_and_log_tail(tmp_path: Path, monkeypatch: pytest.Monke
     assert len(listed) == 1
     assert listed[0]["task_id"] == enq["task_id"]
     assert listed[0]["prompt_preview"] == "hello world task"
+    for omitted in ("exit_code", "elapsed_seconds", "conversation_id"):
+        assert omitted not in listed[0]
 
     cancelled = mcp_server.cancel_task(enq["task_id"])
     assert cancelled["cancelled"] is True
+    st_cancelled = asyncio.run(mcp_server.get_task_status(enq["task_id"]))
+    assert "hint" not in st_cancelled
 
 
 def test_async_get_task_status_non_blocking_parallel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -478,7 +517,7 @@ def test_git_diff_stat_preset_and_structured_capabilities(
         model="gemini-4-hydrogen-high",
     )
     assert enq_plan["mode"] == "plan"
-    assert enq_plan["effort"] is None  # Suppressed because model already ends with -high
+    assert "effort" not in enq_plan  # Suppressed because model already ends with -high
 
     enq_edit = mcp_server.enqueue_task(
         prompt="fmt=json touch_file=app.py",
@@ -664,6 +703,11 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
     task = db.get_task(enq["task_id"], bus_dir=bus_dir)
     assert task is not None
 
+    monkeypatch.delenv("AGY_ALLOW_SKIP_PERMISSIONS", raising=False)
+    assert WorkerConfig.from_env().allow_skip_permissions is True
+    monkeypatch.setenv("AGY_ALLOW_SKIP_PERMISSIONS", "0")
+    assert WorkerConfig.from_env().allow_skip_permissions is False
+
     with pytest.raises(PermissionError, match="AGY_ALLOW_SKIP_PERMISSIONS"):
         build_agy_command(task, str(mock_agy), allow_skip_permissions=False)
 
@@ -707,12 +751,21 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
     try:
         st = asyncio.run(mcp_server.get_task_status(enq["task_id"], wait_seconds=5))
         assert st["status"] == "done"
+        assert st["exit_code"] == 0
+        assert st["elapsed_seconds"] is not None
         assert st["model"] == "gemini-2.5-pro"
         assert st["effort"] == "high"
         assert st["agent"] == "coder"
         assert st["continue_latest"] is True
         assert st["project"] == "proj-alpha"
         assert st["remote_agent"] is True
+        assert st["conversation_id"] and f'conversation_id="{st["conversation_id"]}"' in st["hint"]
+
+        listed_done = mcp_server.list_tasks(limit=5, status="done")
+        assert len(listed_done) == 1
+        assert listed_done[0]["exit_code"] == 0
+        assert listed_done[0]["elapsed_seconds"] is not None
+        assert listed_done[0]["conversation_id"] == st["conversation_id"]
 
         caps = mcp_server.get_agy_capabilities()
         assert caps["worker_alive"] is True
@@ -720,6 +773,8 @@ def test_extended_agy_flags_capabilities_and_wait_seconds(
         assert any(m["id"] == "gemini-4-hydrogen-high" for m in caps["models"])
         assert "coder" in caps["agents"]
         assert caps["allow_skip_permissions"] is True
+        for raw_key in ("models_raw", "agents_raw", "usage_raw"):
+            assert raw_key not in caps
     finally:
         worker.stop()
         thread.join(timeout=5)
@@ -985,7 +1040,7 @@ def test_default_gemini_model_and_quota_warnings(
 
     explicit = mcp_server.enqueue_task(prompt="hello", cwd=str(repo), model="gemini-4-hydrogen-high")
     assert explicit["model"] == "gemini-4-hydrogen-high"
-    assert explicit["effort"] is None  # tier suffix still suppresses preset effort
+    assert "effort" not in explicit  # tier suffix still suppresses preset effort
 
     caps = mcp_server.get_agy_capabilities()
     assert caps["quota_low"] is True

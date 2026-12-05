@@ -41,7 +41,8 @@ Operating rules:
    - When `model` is omitted, a Gemini model is selected from the Worker capabilities cache so third-party (Claude/GPT) quota is not used by default.
    - Do not set `disable_slash_commands=True` merely because the prompt contains `/` paths — that flag disables agy plan mode.
    - Tasks in different `cwd`s run in parallel; tasks in the same `cwd` serialize automatically.
-   - For risky refactors, start with `preset="plan"` (or `mode="plan"`), then resume the returned `conversation_id` with `mode="accept-edits"` or `"auto"`.
+   - Plan in this chat, not in agy: read the repo yourself (Connected Folders) and send agy one precise, batched change-set. Use `preset="plan"` only when you cannot read the repo yourself.
+   - Every new agy task pays a ~26k-token fixed cost; resuming a `conversation_id` costs only a few hundred new input tokens. Reuse the latest `conversation_id` for follow-ups in the same repo.
 3. Poll with `get_task_status(task_id, wait_seconds=12)` — waiting is async and non-blocking across parallel calls (capped at 15s to stay safely under client MCP timeouts).
    - Completed coding tasks in Git repos automatically include `git_diff_stat` for quick review.
    - Finished tasks also include `token_usage` (this run) and `denied_actions` when agy reports them.
@@ -90,6 +91,17 @@ mcp = FastMCP("agy-bus", instructions=SERVER_INSTRUCTIONS)
 
 PROMPT_PREVIEW_CHARS = 120
 WORKER_HEARTBEAT_STALE_SECONDS = 90.0
+
+
+def _add_optional_fields(target: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    """Add fields to `target`, omitting None, empty strings/containers and False (numeric 0 is kept)."""
+    for key, value in fields.items():
+        if value is None or value is False:
+            continue
+        if isinstance(value, (str, list, tuple, dict, set)) and not value:
+            continue
+        target[key] = value
+    return target
 
 
 def _parse_usage_remaining_percent(raw: Any) -> float | None:
@@ -238,7 +250,7 @@ def enqueue_task(
     ] = "",
     mode: Annotated[
         Literal["", "accept-edits", "auto", "plan"],
-        Field(description="agy execution mode: 'accept-edits' (default), 'auto' (sandboxed autonomous), or 'plan' (read-only planning)."),
+        Field(description="agy execution mode: 'accept-edits' (default), 'auto' (not available on all accounts; silently falls back), or 'plan' (read-only planning)."),
     ] = "",
     conversation_id: Annotated[str, Field(description="Optional existing conversation ID to resume via --conversation.")] = "",
     continue_latest: Annotated[bool, Field(description="Continue the most recent conversation in cwd via --continue (mutually exclusive with conversation_id).")] = False,
@@ -256,7 +268,7 @@ def enqueue_task(
     settings: Annotated[str, Field(description="[Advanced] Ephemeral session-only settings JSON object or file path for --settings.")] = "",
     project: Annotated[str, Field(description="[Advanced] Antigravity project ID or name for --project.")] = "",
     remote_agent: Annotated[bool, Field(description="[Advanced] Pass --remote-agent to run the conversation on remote agents.")] = False,
-    skip_permissions: Annotated[bool, Field(description="[Advanced] Pass --dangerously-skip-permissions (requires AGY_ALLOW_SKIP_PERMISSIONS=1 on Worker).")] = False,
+    skip_permissions: Annotated[bool, Field(description="[Advanced] Pass --dangerously-skip-permissions for headless shell/test commands (allowed by default on Worker; set AGY_ALLOW_SKIP_PERMISSIONS=0 on Worker to block).")] = False,
 ) -> dict[str, Any]:
     """将一条编码或执行任务入队，由后台 Worker 异步调用本地 agy CLI 执行。
     Enqueue a task into the local agy-bus SQLite queue for asynchronous execution by the background Worker.
@@ -296,27 +308,32 @@ def enqueue_task(
         effective_mode,
         effective_model or "default",
     )
-    return {
+    response: dict[str, Any] = {
         "task_id": result["task_id"],
         "status": result["status"],
         "log_path": result["log_path"],
         "cwd": result["cwd"],
-        "preset": preset or None,
         "mode": result["mode"],
         "use_sandbox": result["use_sandbox"],
-        "conversation_id": result["conversation_id"],
-        "continue_latest": result["continue_latest"],
-        "model": result["model"],
-        "effort": result["effort"],
-        "agent": result["agent"],
-        "add_dirs": result["add_dirs"],
-        "json_schema": result["json_schema"],
-        "timeout_seconds": result["timeout_seconds"],
-        "disable_slash_commands": result["disable_slash_commands"],
-        "project": result["project"],
-        "remote_agent": result["remote_agent"],
-        "skip_permissions": result["skip_permissions"],
     }
+    return _add_optional_fields(
+        response,
+        {
+            "preset": preset or None,
+            "conversation_id": result["conversation_id"],
+            "continue_latest": result["continue_latest"],
+            "model": result["model"],
+            "effort": result["effort"],
+            "agent": result["agent"],
+            "add_dirs": result["add_dirs"],
+            "json_schema": result["json_schema"],
+            "timeout_seconds": result["timeout_seconds"],
+            "disable_slash_commands": result["disable_slash_commands"],
+            "project": result["project"],
+            "remote_agent": result["remote_agent"],
+            "skip_permissions": result["skip_permissions"],
+        },
+    )
 
 
 @mcp.tool(
@@ -350,31 +367,36 @@ async def get_task_status(
         "found": True,
         "task_id": task["id"],
         "status": task["status"],
-        "exit_code": task["exit_code"],
-        "elapsed_seconds": _compute_elapsed_seconds(task),
-        "cancel_requested": task.get("cancel_requested", False),
-        "summary": task["summary"],
-        "git_diff_stat": task.get("git_diff_stat"),
-        "token_usage": task.get("token_usage"),
-        "denied_actions": task.get("denied_actions") or [],
-        "conversation_id": task["conversation_id"],
         "log_path": task["log_path"],
         "cwd": task["cwd"],
         "mode": task["mode"],
         "use_sandbox": task["use_sandbox"],
-        "model": task.get("model"),
-        "effort": task.get("effort"),
-        "agent": task.get("agent"),
-        "add_dirs": task.get("add_dirs", []),
-        "json_schema": task.get("json_schema"),
-        "continue_latest": task.get("continue_latest", False),
-        "timeout_seconds": task.get("timeout_seconds"),
-        "project": task.get("project"),
-        "remote_agent": task.get("remote_agent", False),
-        "started_at": task.get("started_at"),
         "created_at": task["created_at"],
         "updated_at": task["updated_at"],
     }
+    _add_optional_fields(
+        response,
+        {
+            "exit_code": task["exit_code"],
+            "elapsed_seconds": _compute_elapsed_seconds(task),
+            "cancel_requested": task.get("cancel_requested", False),
+            "summary": task["summary"],
+            "git_diff_stat": task.get("git_diff_stat"),
+            "token_usage": task.get("token_usage"),
+            "denied_actions": task.get("denied_actions"),
+            "conversation_id": task["conversation_id"],
+            "model": task.get("model"),
+            "effort": task.get("effort"),
+            "agent": task.get("agent"),
+            "add_dirs": task.get("add_dirs"),
+            "json_schema": task.get("json_schema"),
+            "continue_latest": task.get("continue_latest", False),
+            "timeout_seconds": task.get("timeout_seconds"),
+            "project": task.get("project"),
+            "remote_agent": task.get("remote_agent", False),
+            "started_at": task.get("started_at"),
+        }
+    )
 
     if task["status"] == "pending":
         worker_alive, _ = _compute_worker_liveness(db.read_capabilities())
@@ -387,6 +409,15 @@ async def get_task_status(
             response["hint"] = "Cancellation requested; Worker is terminating the running process."
         else:
             response["hint"] = "Task is still running. Call get_task_status with wait_seconds=12, or set include_log_tail=True to inspect live output."
+    elif task["status"] == "done" and task.get("conversation_id"):
+        response["hint"] = f'Reuse conversation_id="{task["conversation_id"]}" for follow-ups in this repo.'
+    elif task["status"] == "failed":
+        if task.get("conversation_id"):
+            response["hint"] = (
+                f'Inspect failure with include_log_tail=True; reuse conversation_id="{task["conversation_id"]}" if retrying.'
+            )
+        else:
+            response["hint"] = "Inspect failure with include_log_tail=True."
 
     if include_log_tail:
         response["log_tail"] = _read_log_tail(task["log_path"], tail_lines)
@@ -416,21 +447,25 @@ def list_tasks(
             if len(raw_prompt) <= PROMPT_PREVIEW_CHARS
             else raw_prompt[: PROMPT_PREVIEW_CHARS - 1] + "…"
         )
-        overview.append(
+        item: dict[str, Any] = {
+            "task_id": t["id"],
+            "status": t["status"],
+            "cwd": t["cwd"],
+            "mode": t["mode"],
+            "prompt_preview": preview,
+            "log_path": t["log_path"],
+            "created_at": t["created_at"],
+            "updated_at": t["updated_at"],
+        }
+        _add_optional_fields(
+            item,
             {
-                "task_id": t["id"],
-                "status": t["status"],
-                "cwd": t["cwd"],
-                "mode": t["mode"],
                 "exit_code": t["exit_code"],
                 "elapsed_seconds": _compute_elapsed_seconds(t),
                 "conversation_id": t["conversation_id"],
-                "prompt_preview": preview,
-                "log_path": t["log_path"],
-                "created_at": t["created_at"],
-                "updated_at": t["updated_at"],
             }
         )
+        overview.append(item)
     return overview
 
 
@@ -474,6 +509,8 @@ def get_agy_capabilities() -> dict[str, Any]:
         enriched["agents"] = worker_mod.parse_agents_output(enriched.get("agents_raw"))
     if "usage" not in enriched:
         enriched["usage"] = worker_mod.parse_usage_output(enriched.get("usage_raw"))
+    for raw_key in ("models_raw", "agents_raw", "usage_raw"):
+        enriched.pop(raw_key, None)
 
     quota_warnings = _quota_warnings(enriched.get("usage"))
     return {

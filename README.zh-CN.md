@@ -20,7 +20,11 @@
 
 ---
 
+**省下 `agy` 额度：让 Gemini 桌面客户端负责思考，`agy` 只负责动手。**
+
 **`agy-bus`** 让 **Gemini 桌面客户端（Task 模式）** 专注于高层次的 **Tech Lead 与架构规划**，同时通过基于 SQLite (WAL) 的本地异步任务总线，将重度编码、跨仓库并发改造与长耗时构建任务交给**宿主机后台 `agy` Worker** 执行。
+
+> **省在哪里：** 读代码、做方案、审结果都消耗 Gemini 桌面客户端的 Task 额度；`agy` 只接收精确、批量的改动任务。后续追问会续用同一个 agy 会话：新开一个 agy 任务固定开销约 2.6 万 input token，续用会话每轮只新增几百 input token（agy 1.5.24 实测）。每个完成的任务都会返回本次 `token_usage`，消耗一目了然。
 
 - **Gemini 桌面客户端**：负责需求拆解、只读规划、多仓库并发派单与结果验收。
 - **后台并发 Worker（`agy-bus-worker`）**：作为 macOS 原生常驻服务（`LaunchAgent`）运行，完整继承本机 `PATH`、Git、SSH 密钥与 `agy` 登录态。
@@ -77,7 +81,7 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 - `--dir <path>` — 指定安装目录（默认：`~/.agy-bus`，或环境变量 `AGY_BUS_INSTALL_DIR`）
 - `--no-service` — 仅安装依赖并运行测试，不注册 macOS `LaunchAgent`
 - `--no-skill` — 跳过自动同步 `~/.gemini/skills/agy-bus-orchestrator/SKILL.md`
-- `--allow-skip-permissions` — 在后台服务环境变量中写入 `AGY_ALLOW_SKIP_PERMISSIONS=1`
+- `--allow-skip-permissions` — 在后台服务环境变量中显式写入 `AGY_ALLOW_SKIP_PERMISSIONS=1`（现已默认开启）
 - `--uninstall` — 停止并卸载 macOS `LaunchAgent` 服务
 
 </details>
@@ -135,9 +139,11 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 | 14 | `settings` | `--settings <json_or_path>` | `""` | 仅本次会话生效的临时配置 JSON 对象或文件路径 |
 | 15 | `project` | `--project <id_or_name>` | `""` | 指定 Antigravity Project ID 或名称 |
 | 16 | `remote_agent` | `--remote-agent` | `False` | 在远端 Agent 上运行会话 |
-| 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | 需 Worker 显式设置 `AGY_ALLOW_SKIP_PERMISSIONS=1` 才允许使用（否则安全拒绝） |
+| 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | Worker 默认放行（如需禁用，在 Worker 环境变量中设为 `AGY_ALLOW_SKIP_PERMISSIONS=0`） |
 
 > **什么时候不要把任务交给 `agy-bus`：** 列目录、阅读 README、简短问答应由 Gemini 桌面客户端的 Task 对话直接完成，不要派给 `agy`（这类轻量任务也可能消耗数万 agy token）。`preset="code"` 与 `preset="deep"` 的默认 `mode` 是 `"accept-edits"`（不是 `"auto"`）。若 `get_agy_capabilities()` 返回 `quota_low`，应暂缓非必要的 agy 任务。
+
+> **返回结构变更：** MCP 返回会省略空字段（`None`、`""`、`[]`、`False`）以节省 token，数值 `0`（如 `exit_code`）会保留。调用方请用 `.get("effort")` 而非 `["effort"]`——这对直接按 key 取值的调用方是破坏性变更。
 
 ## CLI 诊断工具与环境变量
 
@@ -164,7 +170,7 @@ agy-bus mcp                 # 直接运行 stdio MCP Server
 | `AGY_MAX_WORKERS` | `2` | 跨不同 `cwd` 的最大并发执行线程数 |
 | `AGY_TASK_TIMEOUT` | `1800` | 单任务默认超时时间（秒） |
 | `AGY_NOTIFY` | `1` | 任务完成后发送 macOS 桌面通知（默认开启，`0` 关闭） |
-| `AGY_ALLOW_SKIP_PERMISSIONS` | `0` | 安全闸门：仅设为 `1` 时允许任务传入 `skip_permissions=True` |
+| `AGY_ALLOW_SKIP_PERMISSIONS` | `1` | 允许任务传入 `skip_permissions=True`（默认开启，设为 `0` 可禁用） |
 | `AGY_CAPABILITIES_INTERVAL` | `600` | 刷新 `agy --version`、`models`、`agents` 与 `usage` 缓存的周期（秒） |
 
 ## 常见问题排查

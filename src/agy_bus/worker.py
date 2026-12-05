@@ -80,7 +80,7 @@ class WorkerConfig:
     max_workers: int = DEFAULT_MAX_WORKERS
     task_timeout: int = DEFAULT_TASK_TIMEOUT
     notify: bool = True
-    allow_skip_permissions: bool = False
+    allow_skip_permissions: bool = True
     capabilities_interval: float = DEFAULT_CAPABILITIES_INTERVAL
     heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL
     prune_interval: float = DEFAULT_PRUNE_INTERVAL
@@ -96,7 +96,7 @@ class WorkerConfig:
             max_workers=max(1, int(os.environ.get("AGY_MAX_WORKERS", str(DEFAULT_MAX_WORKERS)))),
             task_timeout=max(1, int(os.environ.get("AGY_TASK_TIMEOUT", str(DEFAULT_TASK_TIMEOUT)))),
             notify=_env_bool("AGY_NOTIFY", default=True),
-            allow_skip_permissions=_env_bool("AGY_ALLOW_SKIP_PERMISSIONS", default=False),
+            allow_skip_permissions=_env_bool("AGY_ALLOW_SKIP_PERMISSIONS", default=True),
             capabilities_interval=max(
                 30.0,
                 float(os.environ.get("AGY_CAPABILITIES_INTERVAL", str(DEFAULT_CAPABILITIES_INTERVAL))),
@@ -372,7 +372,8 @@ def build_agy_command(
     if task.get("skip_permissions") and not allow_skip_permissions:
         raise PermissionError(
             "Task requested skip_permissions (--dangerously-skip-permissions), "
-            "which is disabled by default. Set AGY_ALLOW_SKIP_PERMISSIONS=1 on the Worker to allow it."
+            "which is disabled on the Worker (AGY_ALLOW_SKIP_PERMISSIONS=0). "
+            "Unset it or set AGY_ALLOW_SKIP_PERMISSIONS=1 on the Worker to allow it."
         )
 
     cmd = [
