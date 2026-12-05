@@ -291,7 +291,7 @@ Step 2 — Add Local MCP in Gemini Desktop App (Task Mode → Connected Apps →
   - Command:                ${MCP_CMD} ${COPIED_NOTE}
   - Allow full file access: Checked (or add ${PROJECT_DIR} to Connected Folders)
 
-Note: No separate Skill import is required — core orchestration rules are built into MCP SERVER_INSTRUCTIONS.
+Note: No separate Skill import is required — core orchestration rules are embedded in the MCP tool descriptions (and SERVER_INSTRUCTIONS).
       (Optional playbook: ${PROJECT_DIR}/skills/agy-bus-orchestrator/SKILL.md)
 
 Diagnostics & Management:

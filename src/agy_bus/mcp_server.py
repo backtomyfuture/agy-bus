@@ -271,8 +271,9 @@ def enqueue_task(
     remote_agent: Annotated[bool, Field(description="[Advanced] Pass --remote-agent to run the conversation on remote agents.")] = False,
     skip_permissions: Annotated[bool, Field(description="[Advanced] Pass --dangerously-skip-permissions for headless shell/test commands (allowed by default on Worker; set AGY_ALLOW_SKIP_PERMISSIONS=0 on Worker to block).")] = False,
 ) -> dict[str, Any]:
-    """将一条编码或执行任务入队，由后台 Worker 异步调用本地 agy CLI 执行。
-    Enqueue a task into the local agy-bus SQLite queue for asynchronous execution by the background Worker.
+    """Enqueue a task for the host-side background `agy` Worker (async SQLite queue; same cwd serializes, different cwds run in parallel).
+    Rules (Gemini-first): handle reading, planning, and normal local file edits yourself first (0 agy tokens). Call this tool only when you need host-side execution outside the sandbox (.venv/Python/builds/tests/git push/gh/SSH), cross-repo parallelism, heavy refactors, or cross-checking.
+    Pass skip_permissions=True (keep use_sandbox=True) whenever running headless shell/test commands. Always reuse the previous conversation_id for follow-ups in the same repo to avoid the ~25k-token cold-start cost.
     """
     effective_model = model.strip() if model and model.strip() else (_select_default_gemini_model() or "")
     effective_mode, effective_effort, effective_timeout = _resolve_preset(
@@ -347,8 +348,8 @@ async def get_task_status(
     tail_lines: Annotated[int, Field(description="Number of log lines to return when include_log_tail=True (max 500).")] = 40,
     wait_seconds: Annotated[int, Field(description="Async non-blocking wait up to N seconds (0..15) for the task to reach a terminal state.")] = 0,
 ) -> dict[str, Any]:
-    """查询指定任务的执行状态、耗时、退出码、精简摘要（<=1500字）、Git 改动摘要、会话 ID 与实时日志。
-    Query status, elapsed time, exit code, concise summary, git diff stat, conversation ID, and optional live log tail.
+    """Query task status, elapsed time, exit code, concise summary (<=1500 chars), git_diff_stat, token_usage, denied_actions, and conversation_id.
+    Poll with wait_seconds=12 (async non-blocking, max 15s); keep include_log_tail=False unless inspecting live progress or debugging failures.
     """
     safe_wait = max(0, min(int(wait_seconds), 15))
     deadline = time.monotonic() + safe_wait

@@ -107,7 +107,7 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 > **为什么直接指向 `.venv/bin/agy-bus-mcp` 而不是用 `uv run`？**
 > 跳过 `uv` 启动与缓存目录读取可实现**毫秒级 MCP 握手**，无论是否勾选全盘文件访问都可稳定运行。
 >
-> **无需单独安装 Skill：** `agy-bus-mcp` 已通过 MCP `SERVER_INSTRUCTIONS` 自动内置核心编排规则，配完 Local MCP 即可开箱即用。如需进阶模板，仓库仍提供可选的 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md)。
+> **无需单独安装 Skill：** `agy-bus-mcp` 已将核心“Gemini 优先”与会话续用规则直接内置于 MCP 工具描述中（并保留 `SERVER_INSTRUCTIONS` 兼容其他客户端），配完 Local MCP 即可开箱即用。如需进阶模板，仓库仍提供可选的 [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md)。
 
 ## MCP 工具与资源列表
 

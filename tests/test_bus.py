@@ -658,6 +658,10 @@ def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
             "cancel_task",
             "get_agy_capabilities",
         }
+        enq_tool = next(t for t in tools_resp["result"]["tools"] if t["name"] == "enqueue_task")
+        assert "Gemini-first" in enq_tool["description"]
+        assert "skip_permissions=True" in enq_tool["description"]
+        assert "conversation_id" in enq_tool["description"]
     finally:
         proc.stdin.close()
         proc.terminate()
