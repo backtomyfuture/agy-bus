@@ -307,9 +307,8 @@ Step 2 — Add Local MCP in Gemini Desktop App (Task Mode → Connected Apps →
   - Command:                ${MCP_CMD} ${COPIED_NOTE}
   - Allow full file access: Checked (or add ${PROJECT_DIR} to Connected Folders)
 
-Step 3 (Optional) — Import Orchestrator Skill in Gemini Desktop App:
-  - Skill file:             ${PROJECT_DIR}/skills/agy-bus-orchestrator/SKILL.md
-  - Note:                   agy-bus works out of the box without it; importing helps Gemini follow multi-repo & Plan-Then-Execute best practices.
+Note: No separate Skill import is required — core orchestration rules are built into MCP SERVER_INSTRUCTIONS.
+      (Optional playbook: ${PROJECT_DIR}/skills/agy-bus-orchestrator/SKILL.md)
 
 Diagnostics & Management:
   - Health check:           agy-bus doctor   (or ${CLI_CMD} doctor)
