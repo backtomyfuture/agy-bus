@@ -13,6 +13,7 @@
 [![MCP Stdio Server](https://img.shields.io/badge/MCP-Stdio%20Server-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
 [![Platform](https://img.shields.io/badge/Platform-macOS-34D399?style=flat-square)](#quick-start)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
+[![agy-bus MCP server](https://glama.ai/mcp/servers/backtomyfuture/agy-bus/badges/score.svg)](https://glama.ai/mcp/servers/backtomyfuture/agy-bus)
 
 **English** | [简体中文](./README.zh-CN.md)
 
