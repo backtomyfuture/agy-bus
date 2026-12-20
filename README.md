@@ -112,7 +112,7 @@ Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, past
 
 ## MCP Tools & Resources
 
-`agy-bus-mcp` exposes **6 tools** and **1 resource**:
+`agy-bus-mcp` exposes **7 tools** and **1 resource**:
 
 | Type | Name | Description |
 | :--- | :--- | :--- |
@@ -120,6 +120,7 @@ Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, past
 | Tool | `enqueue_task(...)` | Supports `preset` (`quick` / `plan` / `code` / `deep`) plus all `agy` CLI options; enqueues an AI coding task for the background `agy` Worker |
 | Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Async non-blocking wait (`0..15s`); returns `status`, `elapsed_seconds`, `exit_code`, `summary`, `git_diff_stat`, `token_usage`, `denied_actions`, `conversation_id`, and live `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | Lists recent tasks (`1..200`) with elapsed duration and truncated prompt previews |
+| Tool | `read_task_output(task_id, start_line=1, end_line=0, search="", context_lines=3, max_chars=4000, cursor="")` | Read output only, with 1-based inclusive lines (0 end = EOF) or literal search. Repeat the same query with `next_cursor` while `has_more`, even on empty scan pages. Restart for new live lines. |
 | Tool | `cancel_task(task_id)` | Cancels `pending` tasks immediately or gracefully terminates `running` process trees |
 | Tool | `get_agy_capabilities()` | Reports Worker heartbeat liveness, structured `models` / `agents` / `usage` quota cache, and `quota_low` / `quota_warnings` when remaining quota is at or below 20% |
 | Resource | `agy://capabilities` | Read-only JSON resource mirroring `get_agy_capabilities()` |
@@ -171,7 +172,7 @@ agy-bus mcp                 # Run the stdio MCP server directly
 | :--- | :--- | :--- |
 | `AGY_BUS_DIR` | `<project_dir>/.agy_bus` | Directory storing `bus.db`, `capabilities.json`, and `logs/` |
 | `AGY_BIN` | Auto-detected | Path to `agy` executable (`PATH` and standard macOS paths: `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) |
-| `AGY_POLL_INTERVAL` | `1.5` | Queue polling interval in seconds |
+| `AGY_POLL_INTERVAL` | `1.5` | Maximum queue polling interval in seconds. After activity the Worker polls at 0.1s, 0.2s and 0.5s through 5s, 30s and 5 minutes respectively. Completion wakes it immediately. |
 | `AGY_MAX_WORKERS` | `2` | Maximum concurrent `agy` subprocesses across distinct `cwd`s |
 | `AGY_TASK_TIMEOUT` | `1800` | Default per-task timeout in seconds |
 | `AGY_NOTIFY` | `1` | macOS desktop notification on completion (`1` enabled; `0` to disable) |

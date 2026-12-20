@@ -654,6 +654,7 @@ def test_mcp_stdio_protocol_handshake(tmp_path: Path) -> None:
         assert tool_names == {
             "enqueue_task",
             "run_host_command",
+            "read_task_output",
             "get_task_status",
             "list_tasks",
             "cancel_task",
@@ -1123,6 +1124,8 @@ def test_run_host_command_and_disable_guard(
         assert ok_res["exit_code"] == 0
         assert ok_res["kind"] == "shell"
         assert "host-ok-123" in ok_res["summary"]
+        page = asyncio.run(mcp_server.read_task_output(ok_res["task_id"]))
+        assert page["content"] == "1:0 host-ok-123\n"
         assert "token_usage" not in ok_res
         assert "conversation_id" not in ok_res
 
@@ -1136,9 +1139,207 @@ def test_run_host_command_and_disable_guard(
         assert fail_res["status"] == "failed"
         assert fail_res["exit_code"] == 3
         assert "boom" in fail_res["summary"]
+
+        long_res = asyncio.run(mcp_server.run_host_command(
+            "printf '%02000d\\n# tests 20\\n# pass 18\\n# fail 2\\nnot ok 5 - example\\n"
+            "AssertionError: missing\\n%02000d' 0 0; exit 7", str(repo), wait_seconds=5,
+        ))
+        summary = long_res["summary"]
+        assert long_res["exit_code"] == 7 and summary.startswith("Command exited with code 7.")
+        assert len(summary) <= 1500
+        for token in ("# fail 2", "not ok 5", "AssertionError: missing", "read_task_output"):
+            assert token in summary
     finally:
         worker.stop()
         thread.join(timeout=5)
+
+
+def test_completion_wakes_full_worker(tmp_path: Path, mock_agy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path))
+    db.init_db()
+    worker = AgyBusWorker(WorkerConfig(
+        bus_dir=tmp_path, agy_bin=str(mock_agy), poll_interval=30, max_workers=1, notify=False,
+    ))
+    first, second = [db.enqueue_task(prompt=cmd, cwd=str(tmp_path), kind="shell")["task_id"]
+                     for cmd in ("sleep 0.3", "printf done")]
+    thread = threading.Thread(target=worker.run_forever, daemon=True)
+    thread.start()
+    try:
+        result = asyncio.run(mcp_server.get_task_status(second, wait_seconds=5))
+        assert result["summary"] == "done"
+        assert db.get_task(first)["updated_at"] <= result["started_at"]
+    finally:
+        worker.stop()
+        thread.join(timeout=2)
+    assert not thread.is_alive()
+
+
+def test_output_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path))
+    db.init_db()
+    task = db.enqueue_task(prompt="example", cwd=str(tmp_path), kind="shell")
+    tid = task["task_id"]
+    path = Path(task["log_path"])
+
+    def read(**kwargs):
+        return asyncio.run(mcp_server.read_task_output(tid, max_chars=256, **kwargs))
+
+    assert asyncio.run(mcp_server.read_task_output("missing_task"))["error"] == "task_not_found"
+    assert read()["error"] == "log_not_ready"
+    header = f"=== agy-bus task: {tid} ===\ncommand: private\n--- STREAM OUTPUT ---\n"
+    nested_footer = "\n--- RESULT ---\nfinished_at: 2026-12-19T00:00:00Z\nstatus: done\nexit_code: 0\n"
+    body = "开始\n--- RESULT ---\nmatch\nmatch again\nend\n" + "汉字" * 400 + "needle [a-z].*\n"
+    path.write_text(header + body + "partial", encoding="utf-8")
+
+    # Search with overlapping context merge & nested separator preservation
+    assert read(search="match", context_lines=1)["content"] == (
+        "2:0 --- RESULT ---\n3:0 match\n4:0 match again\n5:0 end\n"
+    )
+    # Case-sensitive literal search (regex metacharacters treated literally) & long-line omission marker
+    hit = read(search="needle [a-z].*", context_lines=0)
+    assert "needle [a-z].*" in hit["content"]
+    assert "...[omitted " in hit["content"]
+    assert read(search="NEEDLE")["content"] == ""
+    assert "next_cursor" not in read(search="NEEDLE")
+
+    # Cursor validation and frozen live snapshot across appended lines
+    page = read(start_line=6)
+    assert read(cursor=page["next_cursor"])["error"] == "invalid_cursor"
+    assert read(start_line=6, cursor="bad:cursor")["error"] == "invalid_cursor"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(" complete\n")
+    chunks = []
+    while True:
+        assert len(page["content"]) <= 256
+        chunks.append(page["content"].split(" ", 1)[1])
+        if not page["has_more"]:
+            break
+        page = read(start_line=6, cursor=page["next_cursor"])
+    assert "".join(chunks) == "汉字" * 400 + "needle [a-z].*\n"
+    assert read(start_line=7)["content"] == "7:0 partial complete\n"
+
+    # Nested footer inside a live task must NOT be stripped
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(nested_footer)
+    assert "--- RESULT ---" in read(start_line=8)["content"]
+
+    # Terminal task strips only the real trailing Worker footer and keeps no-newline final line
+    db.complete_task(tid, "done", 0, "ok", bus_dir=tmp_path)
+    path.write_text(header + "line1\nno-newline" + nested_footer, encoding="utf-8")
+    final_page = read()
+    assert final_page["live"] is False
+    assert final_page["content"] == "1:0 line1\n2:0 no-newline"
+    assert final_page["has_more"] is False
+
+    # Parameter validation
+    for bad in (
+        {"start_line": 0},
+        {"start_line": 3, "end_line": 2},
+        {"end_line": -1},
+        {"search": "a\nb"},
+        {"search": "x" * 257},
+        {"context_lines": -1},
+        {"context_lines": 11},
+        {"max_chars": 100},
+        {"max_chars": 9000},
+    ):
+        assert asyncio.run(mcp_server.read_task_output(tid, **bad))["error"] == "invalid_parameters"
+    assert asyncio.run(mcp_server.read_task_output(""))["error"] == "invalid_parameters"
+
+    # Concurrent reads do not add tasks
+    async def _concurrent_reads():
+        return await asyncio.gather(
+            mcp_server.read_task_output(tid, start_line=1, end_line=1),
+            mcp_server.read_task_output(tid, start_line=2, end_line=2),
+        )
+
+    c1, c2 = asyncio.run(_concurrent_reads())
+    assert c1["content"] == "1:0 line1\n" and c2["content"] == "2:0 no-newline"
+    assert len(db.list_tasks()) == 1
+
+    # Symlink and deleted file rejection
+    moved = path.rename(tmp_path / "moved")
+    path.symlink_to(moved)
+    assert read()["error"] == "log_unavailable"
+    path.unlink()
+    assert read()["error"] == "log_unavailable"
+
+
+def test_read_output_scan_budget_and_shell_summary_edges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agy_bus import output
+
+    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path))
+    db.init_db()
+    task = db.enqueue_task(prompt="scan", cwd=str(tmp_path), kind="shell")
+    tid = task["task_id"]
+    db.complete_task(tid, "done", 0, "ok", bus_dir=tmp_path)
+    path = Path(task["log_path"])
+    header = f"=== agy-bus task: {tid} ===\ncommand: scan\n--- STREAM OUTPUT ---\n"
+    path.write_text(header + ("alpha line\n" * 60) + "TARGET_HIT\n", encoding="utf-8")
+
+    # Force a small scan budget to verify empty scan pages return next_cursor instead of false miss
+    monkeypatch.setattr(output, "SCAN_BYTES", 200)
+    page = output.read_output(tid, 1, 0, "TARGET_HIT", 0, 500, "")
+    assert page["content"] == "" and page["has_more"] is True and "next_cursor" in page
+    seen_hit = False
+    for _ in range(20):
+        page = output.read_output(tid, 1, 0, "TARGET_HIT", 0, 500, page["next_cursor"])
+        if "TARGET_HIT" in page["content"]:
+            seen_hit = True
+            break
+        if not page["has_more"]:
+            break
+    assert seen_hit
+
+    # Multi-round Node test / TAP counts must be grouped as separate blocks and never summed
+    multi = (
+        "\x1b[32mℹ tests 10\x1b[0m\nℹ pass 10\nℹ fail 0\n"
+        + ("filler line\n" * 200)
+        + "ℹ tests 20\nℹ pass 18\nℹ fail 2\n"
+        "test at src/app.test.js:42:3\n✖ handles timeout\n✖ retries once\n"
+        "AssertionError: expected 200\n"
+    )
+    summary = output.shell_summary(multi, "Command exited with code 1.", 1500)
+    assert len(summary) <= 1500
+    assert summary.startswith("Command exited with code 1.")
+    assert "[block 1]" in summary and "[block 2]" in summary
+    assert "ℹ tests 10" in summary and "ℹ tests 20" in summary and "ℹ fail 2" in summary
+    assert "30" not in summary.split("\n")[2]  # never summed 10+20
+    assert "test at src/app.test.js:42:3" in summary
+    assert "read_task_output" in summary
+
+    # Pathological huge single line & tight max_chars must never exceed max_chars
+    single_line = "X" * 5000
+    capped = output.shell_summary(single_line, "Command exited with code 2.", 300)
+    assert len(capped) <= 300
+    assert capped.startswith("Command exited with code 2.")
+
+
+def test_adaptive_poll_delay_tiers(tmp_path: Path, mock_agy: Path) -> None:
+    worker = AgyBusWorker(WorkerConfig(
+        bus_dir=tmp_path, agy_bin=str(mock_agy), poll_interval=1.5, max_workers=2, notify=False,
+    ))
+    now = time.monotonic()
+    # Idle / no activity yet -> max poll_interval
+    assert worker._poll_delay() == 1.5
+    worker._last_activity = now - 1.0
+    assert worker._poll_delay() == 0.1
+    worker._last_activity = now - 10.0
+    assert worker._poll_delay() == 0.2
+    worker._last_activity = now - 60.0
+    assert worker._poll_delay() == 0.5
+    worker._last_activity = now - 360.0
+    assert worker._poll_delay() == 1.5
+
+    # Respects shorter configured AGY_POLL_INTERVAL
+    fast = AgyBusWorker(WorkerConfig(
+        bus_dir=tmp_path, agy_bin=str(mock_agy), poll_interval=0.15, max_workers=2, notify=False,
+    ))
+    fast._last_activity = now - 10.0
+    assert fast._poll_delay() == 0.15
 
 
 def test_version_matches_pyproject() -> None:

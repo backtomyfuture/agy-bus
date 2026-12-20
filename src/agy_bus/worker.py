@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from agy_bus import db
+from agy_bus import db, output
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,16 +116,6 @@ def truncate_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
     suffix = "\n...[truncated; see log_path for full output]"
     budget = max(0, max_chars - len(suffix))
     return cleaned[:budget].rstrip() + suffix
-
-
-def truncate_tail_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
-    """Keep the trailing output of shell commands (test results/tracebacks) within max_chars."""
-    cleaned = text.strip()
-    if len(cleaned) <= max_chars:
-        return cleaned
-    prefix = "...[truncated; showing tail; see log_path for full output]\n"
-    budget = max(0, max_chars - len(prefix))
-    return prefix + cleaned[-budget:].lstrip()
 
 
 def _extract_conversation_id(obj: Any) -> str | None:
@@ -597,6 +587,8 @@ class AgyBusWorker:
         self._busy_cwds: set[str] = set()
         self._active_futures: set[Future[None]] = set()
         self._shutdown = threading.Event()
+        self._wake = threading.Event()
+        self._last_activity = float("-inf")
         self._started_at = db.utc_now_iso()
         self._cached_capabilities: dict[str, Any] = {}
         self._last_capabilities_ts = 0.0
@@ -606,6 +598,17 @@ class AgyBusWorker:
     def stop(self) -> None:
         """Signal the polling loop to stop claiming new tasks."""
         self._shutdown.set()
+        self._wake.set()
+
+    def _poll_delay(self) -> float:
+        with self._lock:
+            if len(self._active_futures) >= self.config.max_workers:
+                return self.config.poll_interval
+            idle = time.monotonic() - self._last_activity
+        for threshold, delay in ((5, 0.1), (30, 0.2), (300, 0.5)):
+            if idle <= threshold:
+                return min(delay, self.config.poll_interval)
+        return self.config.poll_interval
 
     def _refresh_capabilities_if_needed(self, force: bool = False) -> None:
         now_mono = time.monotonic()
@@ -696,9 +699,10 @@ class AgyBusWorker:
         log_fh: IO[str] | None = None
         log_lock = threading.Lock()
         log_at_line_start = True
+        log_failed = False
 
         def _append_log(line: str) -> None:
-            nonlocal log_at_line_start
+            nonlocal log_at_line_start, log_failed
             if log_fh is None or not line:
                 return
             with log_lock:
@@ -709,7 +713,7 @@ class AgyBusWorker:
                     log_fh.write(line)
                     log_fh.flush()
                 except OSError:
-                    pass
+                    log_failed = True
                 log_at_line_start = line.endswith("\n")
 
         is_shell = (task.get("kind") or "agy") == "shell"
@@ -806,20 +810,20 @@ class AgyBusWorker:
                         status = "cancelled"
                         exit_code = proc.returncode if proc.returncode is not None else -15
                         note = "Command cancelled by user while running."
-                        summary = truncate_tail_summary(f"{note}\n{shell_output}")
                     elif timed_out:
                         status = "failed"
                         exit_code = 124
                         note = f"Command timed out after {effective_timeout}s."
-                        summary = truncate_tail_summary(f"{note}\n{shell_output}")
                     else:
                         exit_code = proc.returncode
-                        if exit_code == 0:
-                            status = "done"
-                            summary = truncate_tail_summary(shell_output)
-                        else:
-                            status = "failed"
-                            summary = truncate_tail_summary(f"Command exited with code {exit_code}.\n{shell_output}")
+                        status = "done" if exit_code == 0 else "failed"
+                    reason = note or (f"Command exited with code {exit_code}." if exit_code else "")
+                    try:
+                        summary = output.shell_summary(shell_output, reason, MAX_SUMMARY_CHARS)
+                    except Exception:
+                        logger.exception("Cannot summarize output for %s", task_id)
+                        fallback_text = f"{reason}\n{shell_output}" if reason else shell_output
+                        summary = truncate_summary(fallback_text)
                 else:
                     token_usage, denied_actions = parse_run_stats(stdout)
 
@@ -887,7 +891,12 @@ class AgyBusWorker:
                 try:
                     log_fh.close()
                 except OSError:
-                    pass
+                    log_failed = True
+
+            if is_shell and (log_failed or log_fh is None):
+                summary = ("Log unavailable or incomplete.\n" + summary.replace(
+                    "; use read_task_output", ""
+                ))[:MAX_SUMMARY_CHARS]
 
             db.complete_task(
                 task_id=task_id,
@@ -932,10 +941,13 @@ class AgyBusWorker:
             fut = executor.submit(self.execute_task, task)
             with self._lock:
                 self._active_futures.add(fut)
+                self._last_activity = time.monotonic()
 
             def _on_done(done_fut: Future[None]) -> None:
                 with self._lock:
                     self._active_futures.discard(done_fut)
+                    self._last_activity = time.monotonic()
+                self._wake.set()
                 exc = done_fut.exception()
                 if exc is not None:
                     logger.error("Unhandled exception in worker thread: %s", exc)
@@ -970,16 +982,15 @@ class AgyBusWorker:
             while not self._shutdown.is_set():
                 self._refresh_capabilities_if_needed(force=False)
                 self._prune_if_needed()
+                self._wake.clear()
                 try:
                     dispatched = self._poll_and_dispatch(executor)
+                    delay = min(0.05, self.config.poll_interval) if dispatched else self._poll_delay()
                 except Exception as exc:
                     logger.exception("Error in worker poll loop: %s", exc)
-                    dispatched = 0
-
-                if dispatched == 0:
-                    self._shutdown.wait(timeout=self.config.poll_interval)
-                else:
-                    self._shutdown.wait(timeout=0.05)
+                    delay = self.config.poll_interval
+                if not self._shutdown.is_set():
+                    self._wake.wait(timeout=delay)
 
             logger.info("Shutdown requested; waiting for in-flight tasks to finish...")
         logger.info("Worker stopped cleanly.")

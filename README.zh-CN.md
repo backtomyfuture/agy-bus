@@ -111,7 +111,7 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 
 ## MCP 工具与资源列表
 
-`agy-bus-mcp` 共暴露 **6 个工具** 与 **1 个资源**：
+`agy-bus-mcp` 共暴露 **7 个工具** 与 **1 个资源**：
 
 | 类型 | 名称 | 说明 |
 | :--- | :--- | :--- |
@@ -119,6 +119,7 @@ curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install
 | Tool | `enqueue_task(...)` | 支持 `preset`（`quick` / `plan` / `code` / `deep`）与完整 `agy` CLI 参数，将 AI 编码/重构任务入队交给后台 `agy` Worker |
 | Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | 异步非阻塞等待（`0..15s`），返回 `status`、`elapsed_seconds`、`exit_code`、`summary`、`git_diff_stat`、`token_usage`、`denied_actions`、`conversation_id` 与实时流式 `log_tail` |
 | Tool | `list_tasks(limit=10, status="")` | 列出最近任务（`1..200`）、耗时与 prompt 预览；支持按状态过滤 |
+| Tool | `read_task_output(task_id, start_line=1, end_line=0, search="", context_lines=3, max_chars=4000, cursor="")` | 按正文行号（从 1 起，含首尾，0 表示读到末尾）或字面关键词回读，无需派单。`has_more` 为真时即使本页为空也用原条件及 `next_cursor` 继续；刷新实时日志时不传游标。 |
 | Tool | `cancel_task(task_id)` | 取消 `pending` 任务，或优雅终止正在 `running` 的任务进程树 |
 | Tool | `get_agy_capabilities()` | 返回 Worker 心跳存活状态、结构化 `models` / `agents` / `usage` 配额缓存，以及额度偏低时的 `quota_low` / `quota_warnings` |
 | Resource | `agy://capabilities` | 只读 JSON 资源，返回与 `get_agy_capabilities()` 相同的 Worker 存活状态与 `agy` 能力缓存 |
@@ -170,7 +171,7 @@ agy-bus mcp                 # 直接运行 stdio MCP Server
 | :--- | :--- | :--- |
 | `AGY_BUS_DIR` | `<项目目录>/.agy_bus` | 存放 `bus.db`、`capabilities.json` 与 `logs/` 的目录 |
 | `AGY_BIN` | 自动探测 | `agy` 可执行文件路径（自动搜索 `PATH` 及 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`） |
-| `AGY_POLL_INTERVAL` | `1.5` | 队列轮询间隔（秒） |
+| `AGY_POLL_INTERVAL` | `1.5` | 队列轮询间隔上限（秒）。派发或完成后 5 秒、30 秒、5 分钟内分别按 0.1、0.2、0.5 秒轮询，任务完成时立即唤醒。 |
 | `AGY_MAX_WORKERS` | `2` | 跨不同 `cwd` 的最大并发执行线程数 |
 | `AGY_TASK_TIMEOUT` | `1800` | 单任务默认超时时间（秒） |
 | `AGY_NOTIFY` | `1` | 任务完成后发送 macOS 桌面通知（默认开启，`0` 关闭） |
