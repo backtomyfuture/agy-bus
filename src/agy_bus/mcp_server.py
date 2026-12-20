@@ -26,7 +26,7 @@ except ImportError:
 
 from mcp.types import ToolAnnotations
 
-from agy_bus import db, worker as worker_mod
+from agy_bus import db, output, worker as worker_mod
 
 SERVER_INSTRUCTIONS = """\
 agy-bus bridges this client with the local `agy` CLI through an asynchronous SQLite task queue.
@@ -48,6 +48,7 @@ Operating rules:
 3. Poll with `get_task_status(task_id, wait_seconds=12)` — waiting is async and non-blocking across parallel calls (capped at 15s to stay safely under client MCP timeouts).
    - Completed coding tasks in Git repos automatically include `git_diff_stat` for quick review.
    - Finished tasks also include `token_usage` (this run) and `denied_actions` when agy reports them.
+   - When a summary is truncated or you need specific log lines/matches, use `read_task_output(task_id, ...)` instead of spawning another shell command to read the log file.
    - Logs stream in real time while `running`; keep `include_log_tail=False` unless checking live progress or debugging failures.
 4. `cancel_task(task_id)` works on both `pending` and `running` tasks (terminates the running process group cleanly).
 """
@@ -378,6 +379,36 @@ async def run_host_command(
     structured_output=False,
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
+async def read_task_output(
+    task_id: Annotated[str, Field(description="Task ID whose saved log output to read (read-only, no shell spawned).")],
+    start_line: Annotated[int, Field(description="1-based inclusive starting body line number (default 1).")] = 1,
+    end_line: Annotated[int, Field(description="1-based inclusive ending body line number (0 = current EOF).")] = 0,
+    search: Annotated[str, Field(description="Optional case-sensitive single-line literal search term (1..256 chars, no regex).")] = "",
+    context_lines: Annotated[int, Field(description="Context lines before and after each search match (0..10, default 3).")] = 3,
+    max_chars: Annotated[int, Field(description="Character budget for returned content including line:col labels (256..8000, default 4000).")] = 4000,
+    cursor: Annotated[str, Field(description="Opaque pagination cursor from a prior next_cursor; keep task_id and query params identical.")] = "",
+) -> dict[str, Any]:
+    """Read saved output without running another command. Lines are 1-based, inclusive (end_line=0: EOF).
+    Search a case-sensitive literal with 0..10 context lines. Content uses line:character-offset labels
+    and a 256..8000 character budget. While has_more, repeat the query with cursor=next_cursor,
+    even for empty scan pages. Live snapshots include only complete lines; refresh without a cursor.
+    """
+    return await asyncio.to_thread(
+        output.read_output,
+        task_id,
+        start_line,
+        end_line,
+        search,
+        context_lines,
+        max_chars,
+        cursor,
+    )
+
+
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+)
 async def get_task_status(
     task_id: Annotated[str, Field(description="Task ID returned by enqueue_task.")],
     include_log_tail: Annotated[bool, Field(description="Include the last tail_lines of the live or finished task log (keep False unless checking progress or debugging).")] = False,
@@ -388,10 +419,14 @@ async def get_task_status(
     Poll with wait_seconds=12 (async non-blocking, max 15s); keep include_log_tail=False unless inspecting live progress or debugging failures.
     """
     safe_wait = max(0, min(int(wait_seconds), 15))
-    deadline = time.monotonic() + safe_wait
+    started = time.monotonic()
     task = db.get_task(task_id)
-    while task is not None and task["status"] in ("pending", "running") and time.monotonic() < deadline:
-        await asyncio.sleep(0.5)
+    while task is not None and task["status"] in ("pending", "running"):
+        elapsed = time.monotonic() - started
+        if elapsed >= safe_wait:
+            break
+        interval = 0.1 if elapsed < 1 else 0.25 if elapsed < 3 else 0.5
+        await asyncio.sleep(min(interval, safe_wait - elapsed))
         task = db.get_task(task_id)
 
     if task is None:
@@ -453,10 +488,11 @@ async def get_task_status(
     elif task["status"] == "failed":
         if task.get("conversation_id"):
             response["hint"] = (
-                f'Inspect failure with include_log_tail=True; reuse conversation_id="{task["conversation_id"]}" if retrying.'
+                f'Inspect failure with read_task_output(task_id, search=...) or include_log_tail=True; '
+                f'reuse conversation_id="{task["conversation_id"]}" if retrying.'
             )
         else:
-            response["hint"] = "Inspect failure with include_log_tail=True."
+            response["hint"] = "Inspect failure with read_task_output(task_id, search=...) or include_log_tail=True."
 
     if include_log_tail:
         response["log_tail"] = _read_log_tail(task["log_path"], tail_lines)
