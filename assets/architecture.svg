@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 460" width="1100" height="460" role="img" aria-label="agy-bus v0.3 Architecture Diagram">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 470" width="1120" height="470" role="img" aria-label="agy-bus v2.0 Architecture Diagram">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0B1020"/>
@@ -7,10 +7,6 @@
     <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#38BDF8"/>
       <stop offset="100%" stop-color="#818CF8"/>
-    </linearGradient>
-    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#34D399"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
     </linearGradient>
     <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
       <feGaussianBlur stdDeviation="4" result="blur"/>
@@ -23,10 +19,10 @@
       .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #F8FAFC; }
       .subtitle { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #94A3B8; }
       .label { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #E2E8F0; }
-      .mono { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #7DD3FC; }
-      .mono-green { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6EE7B7; }
-      .mono-dim { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #94A3B8; }
-      .badge { font: 700 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: 0.6px; }
+      .mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #7DD3FC; }
+      .mono-green { font: 500 10.8px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6EE7B7; }
+      .mono-dim { font: 500 10.6px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #94A3B8; }
+      .badge { font: 700 9.8px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: 0.55px; }
       .flow-line { stroke-dasharray: 8 6; animation: dash 1.6s linear infinite; }
       .flow-line-rev { stroke-dasharray: 6 6; animation: dashRev 2.2s linear infinite; }
       @keyframes dash { to { stroke-dashoffset: -28; } }
@@ -35,109 +31,111 @@
   </defs>
 
   <!-- Background -->
-  <rect width="1100" height="460" rx="16" fill="url(#bg)"/>
+  <rect width="1120" height="470" rx="16" fill="url(#bg)"/>
   <g opacity="0.06" stroke="#94A3B8" stroke-width="1">
-    <path d="M0 58 H1100 M0 116 H1100 M0 174 H1100 M0 232 H1100 M0 290 H1100 M0 348 H1100 M0 406 H1100"/>
-    <path d="M110 0 V460 M220 0 V460 M330 0 V460 M440 0 V460 M550 0 V460 M660 0 V460 M770 0 V460 M880 0 V460 M990 0 V460"/>
+    <path d="M0 58 H1120 M0 116 H1120 M0 174 H1120 M0 232 H1120 M0 290 H1120 M0 348 H1120 M0 406 H1120"/>
+    <path d="M112 0 V470 M224 0 V470 M336 0 V470 M448 0 V470 M560 0 V470 M672 0 V470 M784 0 V470 M896 0 V470 M1008 0 V470"/>
   </g>
 
   <!-- Header -->
-  <text x="36" y="42" class="title">agy-bus v0.3 — Local Async MCP Task Bus for macOS</text>
-  <text x="36" y="62" class="subtitle">Decoupled bridge between Gemini Desktop App (Task Mode) and host-side agy CLI background workers</text>
-  <rect x="944" y="24" width="120" height="24" rx="12" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5"/>
-  <text x="964" y="40" class="badge" fill="#7DD3FC">macOS · v0.3.0</text>
+  <text x="36" y="40" class="title">agy-bus v2.0 — Host Command MCP for macOS</text>
+  <text x="36" y="60" class="subtitle">Decoupled bridge between Gemini Desktop (Task Mode) and a single-instance host LaunchAgent Worker · No agy CLI required</text>
+  <rect x="960" y="24" width="124" height="24" rx="12" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5"/>
+  <text x="979" y="40" class="badge" fill="#7DD3FC">macOS · v2.0.0</text>
 
   <!-- Sandbox Boundary Box (Left) -->
-  <rect x="36" y="92" width="300" height="334" rx="14" fill="#131C31" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 4"/>
-  <rect x="52" y="81" width="184" height="22" rx="11" fill="#0C4A6E"/>
+  <rect x="36" y="92" width="308" height="344" rx="14" fill="#131C31" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <rect x="52" y="81" width="174" height="22" rx="11" fill="#0C4A6E"/>
   <text x="64" y="96" class="badge" fill="#7DD3FC">LOCAL MCP SANDBOX</text>
 
   <!-- Gemini Desktop Card -->
-  <rect x="56" y="122" width="260" height="96" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.6" stroke-width="1.2"/>
-  <text x="74" y="149" class="label">✦ Gemini Desktop (Task Mode)</text>
-  <text x="74" y="170" class="subtitle">Tech Lead: plans, decomposes,</text>
-  <text x="74" y="187" class="subtitle">dispatches &amp; reviews git diffs</text>
-  <text x="74" y="206" class="mono-dim">Optional: agy-bus-orchestrator Skill</text>
+  <rect x="54" y="120" width="272" height="100" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.6" stroke-width="1.2"/>
+  <text x="70" y="146" class="label">✦ Gemini Desktop (Task Mode)</text>
+  <text x="70" y="167" class="subtitle">Reads &amp; edits files natively; delegates</text>
+  <text x="70" y="184" class="subtitle">host tests, builds &amp; CLIs to agy-bus</text>
+  <text x="70" y="205" class="mono-dim">20s MCP timeout safe · Git/GitHub friendly</text>
 
   <!-- MCP Arrow Down -->
-  <line x1="186" y1="218" x2="186" y2="254" stroke="#38BDF8" stroke-width="2" class="flow-line"/>
-  <polygon points="181,250 191,250 186,258" fill="#38BDF8"/>
-  <text x="197" y="241" class="mono-dim">stdio JSON-RPC</text>
+  <line x1="190" y1="220" x2="190" y2="256" stroke="#38BDF8" stroke-width="2" class="flow-line"/>
+  <polygon points="185,252 195,252 190,260" fill="#38BDF8"/>
+  <text x="201" y="243" class="mono-dim">stdio JSON-RPC</text>
 
   <!-- agy-bus-mcp Card -->
-  <rect x="56" y="260" width="260" height="148" rx="10" fill="#1E293B" stroke="#818CF8" stroke-opacity="0.65" stroke-width="1.2"/>
-  <text x="74" y="286" class="label">⚡ agy-bus-mcp (FastMCP)</text>
-  <text x="74" y="308" class="mono">• enqueue_task (presets + flags)</text>
-  <text x="74" y="326" class="mono">• async get_task_status (0..15s)</text>
-  <text x="74" y="344" class="mono">• cancel_task (pending &amp; running)</text>
-  <text x="74" y="362" class="mono">• get_agy_capabilities() JSON</text>
-  <text x="74" y="380" class="mono">• list_tasks (elapsed duration)</text>
-  <text x="74" y="397" class="mono-dim">Zero anyOf / outputSchema</text>
+  <rect x="54" y="262" width="272" height="156" rx="10" fill="#1E293B" stroke="#818CF8" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="70" y="288" class="label">⚡ agy-bus-mcp (6 Tools · 3.9 KB)</text>
+  <text x="70" y="310" class="mono">• run_host_command (≤17s · request_id)</text>
+  <text x="70" y="328" class="mono">• get_task_status (async 50→250ms)</text>
+  <text x="70" y="346" class="mono">• read_task_output (next_read/search)</text>
+  <text x="70" y="364" class="mono">• cancel_task · list_tasks</text>
+  <text x="70" y="382" class="mono">• get_host_info (health + which)</text>
+  <text x="70" y="402" class="mono-dim">Zero subprocesses · Zero resources</text>
 
-  <!-- Center Bus: SQLite WAL + Capabilities -->
-  <rect x="398" y="132" width="252" height="248" rx="14" fill="#162033" stroke="url(#cyanGrad)" stroke-width="1.8" filter="url(#glow)"/>
-  <rect x="448" y="120" width="152" height="22" rx="11" fill="#312E81"/>
-  <text x="462" y="135" class="badge" fill="#C7D2FE">ASYNC STATE BUS</text>
+  <!-- Center Bus: SQLite WAL + Host State + Logs -->
+  <rect x="404" y="126" width="260" height="276" rx="14" fill="#162033" stroke="url(#cyanGrad)" stroke-width="1.8" filter="url(#glow)"/>
+  <rect x="442" y="114" width="184" height="22" rx="11" fill="#312E81"/>
+  <text x="454" y="129" class="badge" fill="#C7D2FE">STATE BUS (0700 / 0600)</text>
 
-  <text x="418" y="170" class="label">🗄️ .agy_bus/bus.db</text>
-  <text x="418" y="190" class="subtitle">SQLite WAL + BEGIN IMMEDIATE</text>
-  <text x="418" y="208" class="mono-dim">Per-cwd mutex · cancel signal</text>
-  <text x="418" y="224" class="mono-dim">git_diff_stat · 14d auto-prune</text>
+  <text x="422" y="164" class="label">🗄️ .agy_bus/bus.db</text>
+  <text x="422" y="183" class="subtitle">SQLite WAL + BEGIN IMMEDIATE</text>
+  <text x="422" y="201" class="mono-dim">Git worktree mutex · request_id</text>
+  <text x="422" y="217" class="mono-dim">timed_out / interrupted · 14d prune</text>
 
-  <line x1="418" y1="240" x2="630" y2="240" stroke="#334155" stroke-width="1"/>
+  <line x1="422" y1="234" x2="646" y2="234" stroke="#334155" stroke-width="1"/>
 
-  <text x="418" y="264" class="label">🧭 capabilities.json</text>
-  <text x="418" y="284" class="subtitle">Worker heartbeat + structured</text>
-  <text x="418" y="301" class="mono-dim">models[] / agents[] / usage[]</text>
+  <text x="422" y="258" class="label">🧭 host_state.json + flock</text>
+  <text x="422" y="277" class="subtitle">Single-instance lock &amp; heartbeat</text>
+  <text x="422" y="295" class="mono-dim">L2 env snapshot · refresh trigger</text>
 
-  <line x1="418" y1="318" x2="630" y2="318" stroke="#334155" stroke-width="1"/>
+  <line x1="422" y1="312" x2="646" y2="312" stroke="#334155" stroke-width="1"/>
 
-  <text x="418" y="344" class="label">📄 logs/&lt;task_id&gt;.log</text>
-  <text x="418" y="362" class="mono-dim">Live line-buffered stream (≤1500c)</text>
+  <text x="422" y="336" class="label">📄 logs/&lt;task_id&gt;.log</text>
+  <text x="422" y="355" class="subtitle">10 MiB cap · O_NOFOLLOW · S_ISREG</text>
+  <text x="422" y="373" class="mono-dim">Error anchors + exact next_read</text>
 
   <!-- Arrows: MCP <-> SQLite -->
-  <line x1="316" y1="312" x2="394" y2="312" stroke="#38BDF8" stroke-width="2.2" class="flow-line"/>
-  <polygon points="390,307 390,317 399,312" fill="#38BDF8"/>
-  <line x1="398" y1="340" x2="320" y2="340" stroke="#818CF8" stroke-width="2" class="flow-line-rev"/>
-  <polygon points="324,335 324,345 315,340" fill="#818CF8"/>
+  <line x1="326" y1="318" x2="400" y2="318" stroke="#38BDF8" stroke-width="2.2" class="flow-line"/>
+  <polygon points="396,313 396,323 405,318" fill="#38BDF8"/>
+  <line x1="404" y1="346" x2="330" y2="346" stroke="#818CF8" stroke-width="2" class="flow-line-rev"/>
+  <polygon points="334,341 334,351 325,346" fill="#818CF8"/>
 
   <!-- Arrows: SQLite <-> Worker -->
-  <line x1="650" y1="220" x2="718" y2="220" stroke="#34D399" stroke-width="2.2" class="flow-line"/>
-  <polygon points="714,215 714,225 723,220" fill="#34D399"/>
-  <line x1="722" y1="278" x2="654" y2="278" stroke="#38BDF8" stroke-width="2" class="flow-line-rev"/>
-  <polygon points="658,273 658,283 649,278" fill="#38BDF8"/>
+  <line x1="664" y1="226" x2="732" y2="226" stroke="#34D399" stroke-width="2.2" class="flow-line"/>
+  <polygon points="728,221 728,231 737,226" fill="#34D399"/>
+  <line x1="736" y1="284" x2="668" y2="284" stroke="#38BDF8" stroke-width="2" class="flow-line-rev"/>
+  <polygon points="672,279 672,289 663,284" fill="#38BDF8"/>
 
   <!-- Host Environment Box (Right) -->
-  <rect x="724" y="92" width="340" height="334" rx="14" fill="#102026" stroke="#34D399" stroke-opacity="0.45" stroke-width="1.5"/>
-  <rect x="740" y="81" width="248" height="22" rx="11" fill="#064E3B"/>
-  <text x="752" y="96" class="badge" fill="#6EE7B7">macOS HOST (FULL AUTH / GIT / SSH)</text>
+  <rect x="738" y="92" width="346" height="344" rx="14" fill="#102026" stroke="#34D399" stroke-opacity="0.45" stroke-width="1.5"/>
+  <rect x="754" y="81" width="276" height="22" rx="11" fill="#064E3B"/>
+  <text x="766" y="96" class="badge" fill="#6EE7B7">macOS HOST (REAL PATH · NET · SSH · KEYCHAIN)</text>
 
   <!-- Worker Daemon Card -->
-  <rect x="744" y="122" width="300" height="106" rx="10" fill="#162B31" stroke="#34D399" stroke-opacity="0.65" stroke-width="1.2"/>
-  <text x="762" y="148" class="label">⚙️ agy-bus-worker (LaunchAgent)</text>
-  <text x="762" y="169" class="subtitle">Native macOS daemon · full PATH &amp; SSH</text>
-  <text x="762" y="188" class="mono-green">Popen process group · live log stream</text>
-  <text x="762" y="206" class="mono-dim">SIGTERM→SIGKILL cancel · git diff stat</text>
+  <rect x="756" y="120" width="310" height="114" rx="10" fill="#162B31" stroke="#34D399" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="772" y="146" class="label">⚙️ agy-bus-worker (LaunchAgent)</text>
+  <text x="772" y="167" class="subtitle">3-tier env: L1 base + L2 probe + L3 cwd</text>
+  <text x="772" y="186" class="mono-green">Adaptive poll 50→500ms · /bin/bash -c</text>
+  <text x="772" y="204" class="mono-dim">killpg SIGTERM→SIGKILL · ≥25s notify</text>
+  <text x="772" y="222" class="mono-dim">Optional AGY_ALLOWED_ROOTS guardrail</text>
 
-  <!-- Branch Arrows to Parallel Repos -->
-  <path d="M842 228 V260 H816 V278" fill="none" stroke="#34D399" stroke-width="2" class="flow-line"/>
-  <polygon points="811,274 821,274 816,282" fill="#34D399"/>
-  <path d="M946 228 V260 H972 V278" fill="none" stroke="#34D399" stroke-width="2" class="flow-line"/>
-  <polygon points="967,274 977,274 972,282" fill="#34D399"/>
+  <!-- Branch Arrows to Parallel Worktrees -->
+  <path d="M858 234 V266 H832 V284" fill="none" stroke="#34D399" stroke-width="2" class="flow-line"/>
+  <polygon points="827,280 837,280 832,288" fill="#34D399"/>
+  <path d="M964 234 V266 H990 V284" fill="none" stroke="#34D399" stroke-width="2" class="flow-line"/>
+  <polygon points="985,280 995,280 990,288" fill="#34D399"/>
 
-  <!-- Repo A Worker -->
-  <rect x="744" y="284" width="144" height="124" rx="10" fill="#1E293B" stroke="#34D399" stroke-opacity="0.5" stroke-width="1.2"/>
-  <text x="757" y="308" class="label">&gt;_ agy CLI #1</text>
-  <text x="757" y="328" class="mono">cwd: repo-a</text>
-  <text x="757" y="346" class="mono-dim">preset: code</text>
-  <text x="757" y="362" class="mono-dim">auto git diff stat</text>
-  <text x="757" y="390" class="badge" fill="#FBBF24">SERIAL PER CWD</text>
+  <!-- Worktree A -->
+  <rect x="756" y="290" width="149" height="128" rx="10" fill="#1E293B" stroke="#34D399" stroke-opacity="0.5" stroke-width="1.2"/>
+  <text x="768" y="314" class="label">&gt;_ Worktree A</text>
+  <text x="768" y="334" class="mono">root: /repo-a</text>
+  <text x="768" y="352" class="mono-dim">pytest · npm · gh</text>
+  <text x="768" y="369" class="mono-dim">/repo-a + /sub lock</text>
+  <text x="768" y="400" class="badge" fill="#FBBF24">SERIAL PER ROOT</text>
 
-  <!-- Repo B Worker -->
-  <rect x="900" y="284" width="144" height="124" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5" stroke-width="1.2"/>
-  <text x="913" y="308" class="label">&gt;_ agy CLI #2</text>
-  <text x="913" y="328" class="mono">cwd: repo-b</text>
-  <text x="913" y="346" class="mono-dim">preset: plan</text>
-  <text x="913" y="362" class="mono-dim">live log tail</text>
-  <text x="913" y="390" class="badge" fill="#34D399">PARALLEL RUN</text>
+  <!-- Worktree B -->
+  <rect x="917" y="290" width="149" height="128" rx="10" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.5" stroke-width="1.2"/>
+  <text x="929" y="314" class="label">&gt;_ Worktree B</text>
+  <text x="929" y="334" class="mono">root: /repo-b</text>
+  <text x="929" y="352" class="mono-dim">build · lint · uv</text>
+  <text x="929" y="369" class="mono-dim">stdin = DEVNULL</text>
+  <text x="929" y="400" class="badge" fill="#34D399">PARALLEL ROOTS</text>
 </svg>

@@ -1,195 +1,288 @@
 <div align="center">
 
-<img src="assets/banner.jpg" alt="agy-bus" width="100%" />
+<img src="assets/banner.jpg" alt="agy-bus — Host Command MCP for Gemini Desktop on macOS" width="100%" />
 
 <br /><br />
 
-# agy-bus
+# agy-bus · Host Command MCP
 
-**Decoupled Local Async MCP Task Bus bridging Gemini Desktop and `agy` CLI**
+**Reliable, recoverable, low-overhead macOS host command runner for Gemini Desktop (Task Mode)**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![MCP Stdio Server](https://img.shields.io/badge/MCP-Stdio%20Server-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
-[![Platform](https://img.shields.io/badge/Platform-macOS-34D399?style=flat-square)](#quick-start)
+**No `agy` CLI required.**
+
+[![Version](https://img.shields.io/badge/Version-v2.0.0-0EA5E9?style=flat-square)](./CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![MCP Stdio](https://img.shields.io/badge/MCP-Stdio%20%C2%B7%206%20Tools-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
+[![Platform](https://img.shields.io/badge/Platform-macOS-34D399?style=flat-square)](#quick-start)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![agy-bus MCP server](https://glama.ai/mcp/servers/backtomyfuture/agy-bus/badges/score.svg)](https://glama.ai/mcp/servers/backtomyfuture/agy-bus)
 
-**English** | [简体中文](./README.zh-CN.md)
+**English** · [简体中文](./README.zh-CN.md)
+
+[Why `agy-bus`?](#why-agy-bus) · [Architecture](#architecture) · [Quick Start](#quick-start) · [MCP Tools](#mcp-tools) · [Security](#security--trust-boundary) · [CLI & Config](#cli--configuration) · [Upgrading from v0.3](#upgrading-from-v03-to-v20)
 
 </div>
 
 ---
 
-**3-Tier Execution Ladder: Gemini edits locally (L1), `run_host_command` runs host tests & git at 0 `agy` tokens (L2), and `enqueue_task` saves `agy` for cross-model reviews, parallel repos, and heavy refactors (L3).**
+## Why `agy-bus`?
 
-**`agy-bus`** turns **Gemini Desktop (Task Mode)** into a **Gemini-First Tech Lead** backed by a **host-side background Worker** over an asynchronous SQLite (WAL) queue.
+Gemini Desktop's Task Mode excels at reading and editing local repositories natively, and pairs cleanly with official MCPs (Git, GitHub). When Gemini needs to **run real host commands**—`pytest`, `npm test`, `uv`, `gh`, linters, builds, or scripts requiring your macOS Homebrew `PATH`, network, SSH agent, or Keychain—built-in sandboxed execution hits hard walls.
 
-> **Real-world 4-stage benchmark ([`docs/benchmarks.md`](./docs/benchmarks.md)):** On a 3-round Python CLI + SQLite project (`mini-ledger`, same `gemini-4-neon-low` model, `agy 1.5.24`), direct `agy` used **1.34M** tokens (17 tests), the old plan-only MCP strategy used **1.52M** (23 tests), Gemini-First MCP cut usage to **642k** (27 tests), and **Gemini-First + `run_host_command`** completed all 3 rounds in **2.5s of host execution at 0 `agy` tokens** while delivering **35 tests (#1 coverage)**.
+| Capability | Built-in `client:run_command` | Naive Stdio Shell MCP | **`agy-bus` v2.0** |
+| :--- | :--- | :--- | :--- |
+| **Real host `PATH`, network, SSH, Keychain** | Sandboxed / restricted | Blocked by MCP sandbox | **Full macOS host via LaunchAgent Worker** |
+| **Survives Gemini's 20s MCP timeout & reconnects** | Tied to sandbox call | Subprocess dies with MCP stdio | **Decoupled Worker + SQLite WAL recovery** |
+| **Immune to macOS `path_helper` `PATH` inversion** | N/A | Often runs `bash -lc` | **3-tier deterministic env + `/bin/bash -c`** |
+| **Concurrent safety across Git worktrees** | None | None | **Serial per Git worktree root; parallel across roots** |
+| **Idempotent retries after disconnect** | None | None | **Optional `request_id` + payload conflict detection** |
+| **Bounded memory & huge output safety** | Truncated inline | Can OOM or deadlock pipes | **10 MiB disk cap + continuous pipe drain (zero deadlock)** |
+| **Token-efficient failure diagnosis** | Raw dump | Raw dump | **ANSI-cleaned evidence windows + exact `next_read` lines** |
+| **MCP schema context cost** | Built-in | Varies | **6 tools, 0 resources, ~3.9 KB `tools/list` JSON** |
 
-- **L1 · Gemini Desktop** reads code, plans, and edits normal files directly via Connected Folders (`0` `agy` tokens).
-- **L2 · `run_host_command`** executes deterministic host commands (`.venv/pytest`, builds, `git commit/push`, `gh`, SSH) in 1–5s at **`0` `agy` tokens** with full host `PATH`, `~/.gitconfig`, and Keychain.
-- **L3 · `enqueue_task` (`agy` Worker)** handles cross-model reviews (e.g. Claude Opus/Sonnet), true multi-repo parallel coding, and heavy isolated refactors—while `agy-bus-mcp` stays strictly inside the sandbox touching only `.agy_bus/`.
+> [!NOTE]
+> **Why keep the `agy-bus` name if `agy` CLI is gone?**
+> v2.0 removes 100% of `agy` CLI orchestration—you do **not** need `agy` installed. To keep upgrades seamless for existing users and MCP registries, the package (`agy_bus`), CLI commands (`agy-bus`, `agy-bus-mcp`, `agy-bus-worker`), default directory (`~/.agy-bus`), LaunchAgent label (`com.local.agy-bus.worker`), and MCP Registry ID (`io.github.backtomyfuture/agy-bus`) remain unchanged.
 
-## Real-World Benchmark
-
-<div align="center">
-  <img src="assets/benchmark.svg" alt="agy-bus A/B/C Benchmark Comparison" width="100%" />
-  <br />
-  <sub>Controlled 3-round <code>mini-ledger</code> benchmark (same Git baseline &amp; <code>gemini-4-neon-low</code> model) — see <a href="./docs/benchmarks.md"><code>docs/benchmarks.md</code></a> for full data &amp; methodology.</sub>
-</div>
-
-## Live Demo
-
-<div align="center">
-  <img src="assets/demo-real.gif" width="95%" alt="agy-bus Real Gemini Desktop Workflow Demo" />
-  <br />
-  <sub>Real Gemini Desktop recording: dispatching parallel code audits across 2 local repositories via <code>@agy-bus</code> (waiting periods edited out).</sub>
-</div>
-
-<details>
-<summary>Animated Vector Overview (<code>assets/demo.svg</code>)</summary>
-
-<div align="center">
-  <img src="assets/demo.svg" width="95%" alt="agy-bus Live Workflow Demo" />
-</div>
-
-</details>
+---
 
 ## Architecture
 
-<div align="center">
-  <img src="assets/architecture.svg" alt="agy-bus Architecture" width="100%" />
-</div>
+<img src="assets/architecture.svg" alt="agy-bus v2.0 Architecture Diagram" width="100%" />
 
-## Why `agy-bus`?
+### Key Design Highlights
 
-| Dimension | Direct `agy` inside Local MCP | `agy-bus` (Async Bus + Host Worker) |
-| :--- | :--- | :--- |
-| **Sandbox & Auth** | Blocked by Local MCP sandbox (`PATH`, SSH, Keychain, `agy` login missing) | Worker runs natively on host OS with full Git, SSH, and `agy` credentials |
-| **Context Bloat** | Raw CLI logs and diffs flood the chat context window | **Reference-over-full-text**: returns `<= 1500` char summary, `conversation_id`, and `log_path` |
-| **Parallelism** | Sequential or unsafe concurrent writes to the same repo | **Per-`cwd` atomic mutex** (`BEGIN IMMEDIATE`) serializes same-repo work & parallelizes across repos |
-| **Long Tasks & Live Control** | Stdio MCP calls time out, run as black boxes, and cannot be cancelled mid-flight | Real-time streaming logs + async non-blocking `wait_seconds` + `cancel_task` for running tasks + automatic `git_diff_stat` |
-| **Model & Agent Discovery** | Client guesses `--model` / `--agent` flags blindly or fails inside sandbox | Worker probes `agy` periodically and exposes structured `models` / `agents` / `usage` via `get_agy_capabilities()` |
+1. **Decoupled Bridge & Single-Instance Worker** — `agy-bus-mcp` is a lightweight stdio FastMCP bridge that spawns **zero subprocesses** and only reads/writes `.agy_bus/`. A single-instance macOS `LaunchAgent` (`agy-bus-worker`, guarded by `fcntl.flock`) owns execution, process-group cleanup (`SIGTERM → SIGKILL`), and crash recovery (`interrupted` state — never silently re-runs commands with unknown side effects).
+2. **Calibrated for Gemini Desktop's 20s Local MCP Timeout** — Empirical testing on Gemini Desktop shows Local MCP tool calls hit a hard `20.0s` `CLIENT_TIMEOUT` that terminates the stdio process. `run_host_command` defaults to `wait_seconds=15` and clamps to `AGY_MAX_WAIT_SECONDS=17` (configurable up to `120s` for other MCP clients), returning cleanly before client timeout while longer jobs continue undisturbed in the Worker.
+3. **3-Tier Deterministic Host Environment** — Commands always execute via `/bin/bash -c` (never `-lc`, avoiding macOS `/etc/profile` `path_helper` overriding Homebrew), with `stdin=DEVNULL` and standard Bash pipeline semantics (no forced `set -o pipefail`, so `... | head` stays exit `0`):
+   - **L1 (Base):** Deterministic `PATH` prioritizing Apple Silicon & Intel Homebrew, `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin` ahead of `/usr/bin`; strips `BASH_ENV`, `ENV`, `CDPATH`, `PROMPT_COMMAND`.
+   - **L2 (Bounded Login Probe):** 2-second sentinel-framed probe importing only a strict toolchain whitelist (`PATH`, `HOMEBREW_*`, `BUN_INSTALL`, `PNPM_HOME`, `NVM_DIR`, `PYENV_ROOT`, `GOPATH`, `CARGO_HOME`, `RUSTUP_HOME`, `UV_CACHE_DIR`, `VOLTA_HOME`, `ASDF_DATA_DIR`)—never arbitrary API keys or secrets. Degrades cleanly to L1 on failure; refresh anytime with `agy-bus refresh-env`.
+   - **L3 (Project):** Executes inside your canonical `cwd` using project-local `.venv`, `node_modules/.bin`, or `uv run`.
+
+---
 
 ## Quick Start
 
-> **Zero Prerequisites**: The installer automatically bootstraps standalone [`uv`](https://docs.astral.sh/uv/) (which provisions Python 3.11+ on demand), creates `.venv`, runs the offline `pytest` verification suite, registers the macOS `LaunchAgent` background service, and copies the MCP command path to your clipboard.
->
-> You only need [`agy` CLI](https://antigravity.google) installed and signed in on your Mac.
-
-### Step 1: One-Line Install & Start macOS Background Worker
+### 1. Install & Start the macOS LaunchAgent Worker
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
 ```
 
-<details>
-<summary>Installer options (custom directory, skip service, enable <code>--dangerously-skip-permissions</code>, uninstall)</summary>
+The installer bootstraps `uv` (and Python 3.11+ if needed), installs into `~/.agy-bus`, runs the test suite, writes & loads `~/Library/LaunchAgents/com.local.agy-bus.worker.plist`, links `~/.local/bin/agy-bus`, and copies `~/.agy-bus/.venv/bin/agy-bus-mcp` to your clipboard.
 
-- `--dir <path>` — Install into a custom directory (default: `~/.agy-bus`, or `AGY_BUS_INSTALL_DIR`)
-- `--no-service` — Sync dependencies and run tests without registering the macOS `LaunchAgent`
-- `--allow-skip-permissions` — Explicitly write `AGY_ALLOW_SKIP_PERMISSIONS=1` in the Worker service environment (enabled by default)
-- `--uninstall` — Stop and remove the macOS `LaunchAgent` service
+<details>
+<summary>Installer options & manual installation from source</summary>
+
+```bash
+# Custom install directory, skip LaunchAgent, or uninstall
+curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --dir ~/tools/agy-bus
+curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --no-service
+curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --uninstall
+
+# Or install from a local git clone
+git clone https://github.com/backtomyfuture/agy-bus.git ~/.agy-bus
+cd ~/.agy-bus && uv sync && .venv/bin/agy-bus install-service
+```
 
 </details>
 
-### Step 2: Add Local MCP in Gemini Desktop App
+### 2. Add `agy-bus` in Gemini Desktop App
 
-Open **Gemini Desktop App → Task Mode → Connected Apps → Local MCP**, paste the copied command path, and save:
+Open **Gemini Desktop → Settings → Connected Apps → Local MCP → Add**:
 
 | Field | Value |
 | :--- | :--- |
 | **Name** | `agy-bus` |
-| **Description** | `Local async task bus for agy CLI` |
-| **Command** | `~/.agy-bus/.venv/bin/agy-bus-mcp` *(already copied to clipboard)* |
-| **Allow full file access** | **Checked** *(or add `~/.agy-bus` to Connected Folders instead)* |
+| **Command** | `~/.agy-bus/.venv/bin/agy-bus-mcp` *(already in clipboard)* |
+| **Allow full file access** | Checked *(or add `~/.agy-bus` to Connected Folders)* |
 
-> **Why point directly to `.venv/bin/agy-bus-mcp` instead of `uv run`?**
-> Skipping `uv` startup and cache directory lookups gives you **millisecond MCP handshakes** and works reliably even without Full File Access.
->
-> **No separate Skill install required:** `agy-bus-mcp` embeds its core Gemini-first & session-reuse rules directly in its MCP tool descriptions (and `SERVER_INSTRUCTIONS` for clients that read it), so adding the Local MCP above is all you need. An optional extended playbook is still provided at [`skills/agy-bus-orchestrator/SKILL.md`](./skills/agy-bus-orchestrator/SKILL.md).
+Paste this recommended **Description** (also printed by `agy-bus doctor` and `agy-bus install-service`):
 
-## MCP Tools & Resources
-
-`agy-bus-mcp` exposes **7 tools** and **1 resource**:
-
-| Type | Name | Description |
-| :--- | :--- | :--- |
-| Tool | `run_host_command(command, cwd, timeout_seconds=120, wait_seconds=12)` | Runs a deterministic shell command directly on the host Worker (`0` `agy` tokens, 1–5s; ideal for `pytest`, builds, `git commit/push`, `gh`) |
-| Tool | `enqueue_task(...)` | Supports `preset` (`quick` / `plan` / `code` / `deep`) plus all `agy` CLI options; enqueues an AI coding task for the background `agy` Worker |
-| Tool | `get_task_status(task_id, include_log_tail=False, tail_lines=40, wait_seconds=0)` | Async non-blocking wait (`0..15s`); returns `status`, `elapsed_seconds`, `exit_code`, `summary`, `git_diff_stat`, `token_usage`, `denied_actions`, `conversation_id`, and live `log_tail` |
-| Tool | `list_tasks(limit=10, status="")` | Lists recent tasks (`1..200`) with elapsed duration and truncated prompt previews |
-| Tool | `read_task_output(task_id, start_line=1, end_line=0, search="", context_lines=3, max_chars=4000, cursor="")` | Read output only, with 1-based inclusive lines (0 end = EOF) or literal search. Repeat the same query with `next_cursor` while `has_more`, even on empty scan pages. Restart for new live lines. |
-| Tool | `cancel_task(task_id)` | Cancels `pending` tasks immediately or gracefully terminates `running` process trees |
-| Tool | `get_agy_capabilities()` | Reports Worker heartbeat liveness, structured `models` / `agents` / `usage` quota cache, and `quota_low` / `quota_warnings` when remaining quota is at or below 20% |
-| Resource | `agy://capabilities` | Read-only JSON resource mirroring `get_agy_capabilities()` |
-
-### `enqueue_task` → `agy` CLI Parameter Mapping (All 17 Parameters)
-
-| # | MCP Parameter | `agy` CLI Flag | Default / Values | Description |
-| :-: | :--- | :--- | :--- | :--- |
-| 1 | `prompt` | `-p <prompt>` | **Required** | Complete self-contained instruction (goal, scope, constraints, verification command) |
-| 2 | `cwd` | Subprocess `cwd` | **Required** | Absolute path to target repo (same `cwd` serializes; different `cwd`s run in parallel) |
-| 3 | `mode` | `--mode <mode>` | `"accept-edits"` (`accept-edits` \| `auto` \| `plan`) | Execution permission mode (`plan` for read-only audits) |
-| 4 | `use_sandbox` | `--sandbox` | `True` | Appends `--sandbox` terminal restriction when `True` |
-| 5 | `conversation_id` | `--conversation <id>` | `""` | Resume an existing conversation returned by a previous task |
-| 6 | `continue_latest` | `--continue` | `False` | Continue the most recent conversation in `cwd` (mutually exclusive with `conversation_id`) |
-| 7 | `model` | `--model <name>` | `""` (defaults to a Gemini model from the Worker capabilities cache) | Override model name (check `get_agy_capabilities` first). When omitted, agy-bus selects a Gemini model so third-party Claude/GPT quota is not used by default. |
-| 8 | `effort` | `--effort <tier>` | `""` (`low` \| `medium` \| `high` \| `xhigh` \| `max`) | Reasoning effort tier |
-| 9 | `agent` | `--agent <name>` | `""` | Target `agy` Agent name |
-| 10 | `add_dirs` | `--add-dir <dir>` | `[]` | Extra workspace directory paths (expanded as repeatable `--add-dir` flags) |
-| 11 | `json_schema` | `--json-schema <schema>` | `""` | Inline JSON Schema string or file path for structured output |
-| 12 | `timeout_seconds` | `--print-timeout <N>s` | `0` (uses `AGY_TASK_TIMEOUT`) | Per-task timeout in seconds (also enforces subprocess timeout) |
-| 13 | `disable_slash_commands` | `--disable-slash-commands` | `False` | Prevents slash/skill expansion in print mode. **Ignored when `mode` is `plan`**, because agy implements plan mode via slash-command expansion. Do not enable this merely because the prompt contains `/` paths. |
-| 14 | `settings` | `--settings <json_or_path>` | `""` | Ephemeral session-only settings JSON object or file path |
-| 15 | `project` | `--project <id_or_name>` | `""` | Antigravity project ID or name |
-| 16 | `remote_agent` | `--remote-agent` | `False` | Runs the conversation on remote agents |
-| 17 | `skip_permissions` | `--dangerously-skip-permissions` | `False` | Allowed by default on the Worker (set `AGY_ALLOW_SKIP_PERMISSIONS=0` on the Worker to disable) |
-
-> **When not to use `agy-bus`:** directory listings, reading a README, and short Q&A should be handled in the Gemini Desktop Task chat itself — do not dispatch them to `agy` (those light tasks can burn tens of thousands of agy tokens). `preset="code"` and `preset="deep"` default to `mode="accept-edits"` (not `auto`). If `get_agy_capabilities()` reports `quota_low`, delay non-essential agy work.
-
-> **Response shape:** MCP responses omit empty fields (`None`, `""`, `[]`, `False`) to save tokens; numeric `0` (e.g. `exit_code`) is kept. Use `.get("effort")` rather than `["effort"]` — this is a breaking change for callers that indexed those keys directly.
-
-## CLI Diagnostics & Environment Variables
-
-`agy-bus` ships a unified management CLI (`~/.agy-bus/.venv/bin/agy-bus`, symlinked to `~/.local/bin/agy-bus`):
-
-```bash
-agy-bus doctor              # Verify Python, bus.db, agy CLI, PATH, and Worker heartbeat
-agy-bus status              # Show Worker ONLINE/OFFLINE status, recent tasks, and durations
-agy-bus logs [task_id]      # Tail Worker background logs or inspect a specific task log
-agy-bus restart             # Restart the background Worker OS service
-agy-bus update              # Pull latest code, sync deps, and restart Worker
-agy-bus clean [--dry-run]   # Prune old terminal tasks & logs (default: 14 days, keep >=50)
-agy-bus worker              # Run the background Worker in the foreground
-agy-bus mcp                 # Run the stdio MCP server directly
+```text
+Host macOS shell command runner for tests, builds, linters, package managers (npm/node/pytest/uv), gh CLI, and host-side scripts that need real host PATH, network, or credentials.
+Rules:
+- Use run_host_command for host shell execution instead of retrying sandboxed client:run_command when host toolchains, network, or auth are needed.
+- Keep using Gemini's native file tools for reading/editing local files, and keep using enabled official MCPs (e.g. Git MCP, GitHub MCP) for operations they cover.
+- When command output is truncated or fails, call read_task_output using the returned next_read range instead of re-running the command with grep/tail.
+- If a command may have been interrupted by an MCP reconnect, call list_tasks(cwd=...) before re-running commands with side effects.
 ```
 
-### Worker Environment Variables
+### 3. Verify Your Setup
+
+```bash
+agy-bus doctor
+```
+
+Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool paths, `0700`/`0600` permissions, and clean LaunchAgent plist).
+
+<details>
+<summary>Dual-mode workflow & coexisting with Gemini's official Git MCP</summary>
+
+- **Standard Chat + GitHub MCP** works best for Issues, PR reviews, release planning, and merges.
+- **Task Mode + Connected Folders + `agy-bus`** works best for editing local files natively and running real host tests/builds/CLIs.
+- **Official Git MCP coexistence:** The recommended Description respects enabled official MCPs. If you prefer running compound `git` commands (`git add && git commit && git push`, `--amend`, `--force-with-lease`) via `run_host_command` without competing routing rules, disable Gemini's built-in **Git** MCP. See [`docs/workflow.md`](./docs/workflow.md) for the full guide.
+
+</details>
+
+---
+
+## MCP Tools
+
+`agy-bus-mcp` exposes **6 tools and 0 resources** (~3.9 KB serialized `tools/list` payload, zero `outputSchema` bloat):
+
+| Tool | Parameters | Annotations | Purpose |
+| :--- | :--- | :--- | :--- |
+| `run_host_command` | `command`, `cwd`, `timeout_seconds=120`, `wait_seconds=-1`, `request_id=""` | `readOnly=false` | Enqueue a host command and wait briefly (`-1` → `15s`, clamped to `AGY_MAX_WAIT_SECONDS=17`). Supports `request_id` idempotency with payload conflict detection. |
+| `get_task_status` | `task_id`, `wait_seconds=0` | `readOnly=true`, `idempotent=true` | Non-blocking async wait (`50ms → 100ms → 250ms`), returning status, `exit_code`, bounded ANSI-cleaned `summary`, `next_read`, and `hint`. |
+| `read_task_output` | `task_id`, `start_line=0`, `end_line=0`, `search=""`, `context_lines=3`, `max_chars=4000`, `cursor=""` | `readOnly=true`, `idempotent=true` | Read 1-based line ranges or literal search matches with deterministic pagination. `start_line=0` auto-jumps to the failure evidence window when truncated. |
+| `cancel_task` | `task_id` | `idempotent=true` | Immediately cancel a `pending` command or terminate a `running` process group (`SIGTERM → SIGKILL`). |
+| `list_tasks` | `limit=10`, `status=""`, `cwd=""` | `readOnly=true`, `idempotent=true` | Inspect recent tasks filtered by `status` or `cwd` (essential for post-reconnect recovery). |
+| `get_host_info` | `cwd=""`, `include_path=false` | `readOnly=true`, `idempotent=true` | Zero-subprocess diagnostic snapshot: Worker liveness, heartbeat age, version compatibility, `env_source`, `cwd_allowed`, and `shutil.which` paths (`git`, `gh`, `node`, `npm`, `python3`, `uv`). |
+
+<details>
+<summary>Real structured response examples (failure evidence window, idempotency conflict, host diagnostics)</summary>
+
+**1. Truncated failure with exact `next_read` evidence window (`run_host_command`)**
+
+```json
+{
+  "found": true,
+  "task_id": "task_1797856857690_0907fd7a",
+  "status": "failed",
+  "cwd": "/Users/you/project",
+  "workspace_key": "/Users/you/project",
+  "exit_code": 1,
+  "elapsed_seconds": 0.1,
+  "output_lines": 182,
+  "log_bytes": 4620,
+  "truncated": true,
+  "summary": "... 116 lines omitted ...\n120: AssertionError: expected 200 got 500\n...",
+  "next_read": { "start_line": 108, "end_line": 170 },
+  "hint": "Call read_task_output(task_id='task_1797856857690_0907fd7a', start_line=108, end_line=170)."
+}
+```
+
+**2. `request_id` payload mismatch guard (`run_host_command`)**
+
+```json
+{
+  "error": "request_id_conflict",
+  "existing_task_id": "task_1797856852256_4f777510",
+  "message": "request_id 'deploy-step-1' already exists with different command/cwd/timeout (existing task_id=task_1797856852256_4f777510)."
+}
+```
+
+**3. Live host diagnostics (`get_host_info`)**
+
+```json
+{
+  "worker_alive": true,
+  "bridge_version": "2.0.0",
+  "worker_version": "2.0.0",
+  "version_compatible": true,
+  "worker_pid": 57990,
+  "heartbeat_age_seconds": 4.2,
+  "shell": "/bin/zsh",
+  "env_source": "login_probe",
+  "env_degraded": false,
+  "active_tasks": 0,
+  "tools": {
+    "git": "/opt/homebrew/bin/git",
+    "gh": "/opt/homebrew/bin/gh",
+    "node": "/opt/homebrew/bin/node",
+    "npm": "/opt/homebrew/bin/npm",
+    "python3": "/opt/homebrew/bin/python3",
+    "uv": "/Users/you/.local/bin/uv"
+  }
+}
+```
+
+</details>
+
+---
+
+## Security & Trust Boundary
+
+> [!IMPORTANT]
+> **Connected Folders do NOT sandbox the LaunchAgent Worker.**
+> `agy-bus-mcp` stays inside Gemini's Local MCP sandbox touching only `.agy_bus/`, while the host `LaunchAgent` Worker executes approved `run_host_command` calls directly under your macOS user account with your real host `PATH`, network, SSH agent, and Keychain. Only connect `agy-bus` to trusted workspaces.
+
+- **No brittle regex blocklists:** Shell string blacklists give false security and break legitimate commands. Instead, `agy-bus` invests in explicit consent, strict file hygiene, and deterministic execution boundaries.
+- **Optional `AGY_ALLOWED_ROOTS` guardrail:** Colon-separated absolute paths verified via `os.path.realpath` + `os.path.commonpath` before spawning `/bin/bash -c` (fails closed if configured with only invalid/relative paths). Treat this as a wrong-directory guardrail, not an OS container.
+- **Private permissions & symlink/FIFO defense:** `.agy_bus/` and `logs/` enforce mode `0700`; `bus.db`, `host_state.json`, `worker.lock`, `refresh_env.request`, and task logs enforce `0600`. Log paths are derived exclusively from strict `task_id` validation (`^task_\d+_[0-9a-f]{8}$`), opened with `O_NOFOLLOW | O_NONBLOCK` + `S_ISREG` verification.
+- **Kill switch:** Set `AGY_ALLOW_HOST_COMMANDS=0` on the Worker to disable command execution without uninstalling.
+
+See [`SECURITY.md`](./SECURITY.md) for the full threat model and vulnerability reporting policy.
+
+---
+
+## CLI & Configuration
+
+### CLI Commands
+
+```bash
+agy-bus doctor [--json]     # Health check: Python, DB perms, legacy rows, Worker, tools, plist drift
+agy-bus status [--cwd DIR]  # Show Worker liveness and recent tasks
+agy-bus logs [task_id]      # Tail Worker/MCP stderr logs or inspect a task log
+agy-bus install-service     # Render (preserving custom env vars) & load v2.0 LaunchAgent plist
+agy-bus refresh-env         # Trigger live Worker to re-probe whitelisted login-shell env
+agy-bus restart             # Reload the LaunchAgent Worker
+agy-bus update              # Git pull, uv sync, warn on legacy state, refresh LaunchAgent
+agy-bus clean [--dry-run]   # Prune old terminal tasks & logs (default: >14 days, keep >=50)
+agy-bus worker | mcp        # Run Worker or stdio MCP server in the foreground
+```
+
+### Environment Variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `AGY_BUS_DIR` | `<project_dir>/.agy_bus` | Directory storing `bus.db`, `capabilities.json`, and `logs/` |
-| `AGY_BIN` | Auto-detected | Path to `agy` executable (`PATH` and standard macOS paths: `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) |
-| `AGY_POLL_INTERVAL` | `1.5` | Maximum queue polling interval in seconds. After activity the Worker polls at 0.1s, 0.2s and 0.5s through 5s, 30s and 5 minutes respectively. Completion wakes it immediately. |
-| `AGY_MAX_WORKERS` | `2` | Maximum concurrent `agy` subprocesses across distinct `cwd`s |
-| `AGY_TASK_TIMEOUT` | `1800` | Default per-task timeout in seconds |
-| `AGY_NOTIFY` | `1` | macOS desktop notification on completion (`1` enabled; `0` to disable) |
-| `AGY_ALLOW_SKIP_PERMISSIONS` | `1` | Allows tasks to pass `skip_permissions=True` (`1` by default; set `0` to block) |
-| `AGY_ALLOW_HOST_COMMANDS` | `1` | Allows `run_host_command` direct shell execution on the Worker (`1` by default; set `0` to block) |
-| `AGY_CAPABILITIES_INTERVAL` | `600` | Refresh interval (seconds) for probing `agy --version`, `models`, `agents`, and `usage` |
+| `AGY_BUS_DIR` | `<project_dir>/.agy_bus` | Runtime state directory (`bus.db`, `host_state.json`, `worker.lock`, `logs/`) |
+| `AGY_POLL_INTERVAL` | `0.5` | Max idle poll interval in seconds (adaptive `0.05 → 0.1 → 0.25 → 0.5s`) |
+| `AGY_MAX_WORKERS` | `2` | Max concurrent commands across distinct Git worktree roots |
+| `AGY_TASK_TIMEOUT` | `120` | Default per-command timeout in seconds (`1..3600`) |
+| `AGY_QUEUE_TTL` | `300` | Max queue wait before pending tasks auto-cancel |
+| `AGY_MAX_LOG_BYTES` | `10485760` | Per-task disk log cap (10 MiB); stdout/stderr continues draining past cap |
+| `AGY_DEFAULT_WAIT_SECONDS` | `15` | Default sync wait when `wait_seconds=-1` |
+| `AGY_MAX_WAIT_SECONDS` | `17` | Max wait clamp (`15..120`; default `17s` stays below Gemini's `20s` timeout) |
+| `AGY_NOTIFY` | `1` | macOS Notification Center alerts (`0` to disable) |
+| `AGY_NOTIFY_MIN_SECONDS` | `25` | Minimum execution duration before sending a completion notification |
+| `AGY_ALLOW_HOST_COMMANDS` | `1` | Set `0` to disable command execution on the Worker |
+| `AGY_ALLOWED_ROOTS` | `""` | Optional colon-separated absolute directory allowlist guardrail |
+| `AGY_SKIP_SHELL_PROBE` | `0` | Set `1` to skip L2 login-shell probe and run with L1 base env only |
 
-## Troubleshooting
+---
 
-- **Task stays `pending` with stale Worker warning**: Run `agy-bus doctor` to check whether the background Worker is running and inspect `.agy_bus/logs/worker.*.log`.
-- **Gemini Desktop hangs on "Next" when adding Local MCP**: Fully quit Gemini Desktop (`Cmd + Q`) and relaunch it to reset its local MCP manager, then verify `.venv/bin/agy-bus-mcp` launches cleanly.
-- **`authentication required` inside Worker logs**: Ensure `agy` is signed in from your normal macOS terminal under the same user account running the background service.
-- **Run test suite locally**:
-  ```bash
-  uv run --offline pytest -v
-  ```
+## Upgrading from v0.3 to v2.0
+
+> [!WARNING]
+> **Breaking Release:** v2.0 removes all `agy` CLI orchestration (`enqueue_task`, `get_agy_capabilities`, `agy://capabilities`, presets, models/agents/usage, and `agy-bus-orchestrator` Skill).
+>
+> **Action required in Gemini Desktop:** Gemini Desktop persists custom Local MCP tool lists in CoreData across restarts and does not allow editing servers in place. After upgrading, **delete `agy-bus` and re-add it** in **Gemini Desktop → Settings → Connected Apps → Local MCP** with the updated **Description** above so the new 6-tool schema loads cleanly.
+
+1. **Upgrade & migrate LaunchAgent:** Run `agy-bus update` (or `agy-bus install-service`). Custom environment variables (such as `AGY_ALLOWED_ROOTS` or `AGY_TASK_TIMEOUT`) are automatically preserved while deprecated `AGY_BIN` / `AGY_ALLOW_SKIP_PERMISSIONS` keys are removed.
+2. **Historical data is safe:** Existing v0.3 `bus.db` tasks remain readable (`list_tasks`, `read_task_output`). Any leftover `pending` non-shell (`kind='agy'`) rows are safely rejected (`failed`, `exit_code: -4`) and never sent to Bash.
+3. **Remove legacy Skill (if installed):** `rm -rf ~/.gemini/skills/agy-bus-orchestrator`.
+4. **Need v0.3 `agy` CLI orchestration?** Check out the frozen legacy tag [`v0.3.0-legacy`](https://github.com/backtomyfuture/agy-bus/tree/v0.3.0-legacy).
+
+---
+
+## Development & Contributing
+
+```bash
+git clone https://github.com/backtomyfuture/agy-bus.git
+cd agy-bus
+uv sync --frozen
+uv run pytest -v
+```
+
+CI runs automatically on both `macos-latest` and `ubuntu-latest` across Python 3.11 and 3.12.
+
+- Read [`CONTRIBUTING.md`](./CONTRIBUTING.md) before opening a PR.
+- Read [`docs/workflow.md`](./docs/workflow.md) for operations, recovery, and troubleshooting.
+- See [`CHANGELOG.md`](./CHANGELOG.md) for release history.
 
 ## License
 
-[MIT](./LICENSE)
+Released under the [MIT License](./LICENSE).

@@ -1,11 +1,11 @@
 [project]
 name = "agy-bus"
-version = "0.3.0"
-description = "Local task bus (MCP Server + background Worker) bridging Gemini Desktop and agy CLI"
+version = "2.0.0"
+description = "Host Command MCP — reliable async host command runner for macOS Gemini Desktop"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-keywords = ["mcp", "gemini", "antigravity", "agy", "cli", "agent", "task-queue"]
+keywords = ["mcp", "gemini", "macos", "shell", "host-command", "task-queue", "sqlite"]
 dependencies = [
     "mcp>=1.6.0,<2.0.0",
 ]

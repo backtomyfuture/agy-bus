@@ -1,81 +1,95 @@
-"""Stdio FastMCP server for agy-bus.
+"""Stdio MCP bridge for agy-bus · Host Command MCP.
 
-Runs inside the Gemini Desktop Local MCP sandbox. Only reads/writes SQLite and
-reads log/capabilities files; never spawns `agy` directly.
+Pure SQLite + read-only log/state access; never spawns subprocesses.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
+import os
 import sys
 import time
-from collections import deque
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
 try:
-    # mcp 2.x renamed FastMCP -> MCPServer
     from mcp.server.mcpserver import MCPServer as FastMCP
 except ImportError:
     from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
 
 from mcp.types import ToolAnnotations
 
-from agy_bus import db, output, worker as worker_mod
+from agy_bus import __version__, db, env, output
 
 SERVER_INSTRUCTIONS = """\
-agy-bus bridges this client with the local `agy` CLI through an asynchronous SQLite task queue.
-Operating rules:
-1. Gemini-first to save agy quota:
-   - Handle reading, planning, code review, and normal file edits yourself in this Gemini Task chat (Connected Folders) — 0 agy tokens.
-   - For deterministic host-side commands outside the sandbox (pytest/.venv/uv/Python 3.11+, builds, linters, git commit/push, gh pr, SSH), use `run_host_command` (0 agy tokens, 1-5s, inherits full host PATH/Keychain/gitconfig).
-   - Use `enqueue_task` (spawns `agy` AI agent) only when you need autonomous multi-turn coding/debugging, cross-repo parallel refactors, or independent cross-check reviews. Batch commands into a single shell call when possible.
-   - Call `get_agy_capabilities` first if you need to check Worker liveness, structured `models`/`agents`, or remaining `usage` quota. If `quota_low` is true or `quota_warnings` is non-empty, delay non-essential agy work or stay on a Gemini model with remaining quota.
-   - Note: if a chosen `model` ID already encodes a tier suffix (e.g. `gemini-4-hydrogen-high`), leave `effort` empty.
-2. Enqueue self-contained prompts (goal, scope, constraints, verification command) via `enqueue_task`.
-   - You can pass `preset` ('quick', 'plan', 'code', 'deep') for sensible defaults; explicit `mode`/`effort`/`timeout_seconds` override the preset.
-   - `preset="code"` and `preset="deep"` default to `mode="accept-edits"` (not `auto`).
-   - When the task needs to run shell commands headlessly (tests, builds, linters), pass `skip_permissions=True` (keeping `use_sandbox=True`, the default): in headless print mode, `mode="accept-edits"` only auto-approves file edits and auto-denies shell commands.
-   - When `model` is omitted, a Gemini model is selected from the Worker capabilities cache so third-party (Claude/GPT) quota is not used by default.
-   - Do not set `disable_slash_commands=True` merely because the prompt contains `/` paths — that flag disables agy plan mode.
-   - Tasks in different `cwd`s run in parallel; tasks in the same `cwd` serialize automatically.
-   - Every new agy task pays a ~25k-token fixed cost; resuming a `conversation_id` reuses agy's cache and cuts new input tokens dramatically. Always reuse the latest `conversation_id` for follow-ups in the same repo.
-3. Poll with `get_task_status(task_id, wait_seconds=12)` — waiting is async and non-blocking across parallel calls (capped at 15s to stay safely under client MCP timeouts).
-   - Completed coding tasks in Git repos automatically include `git_diff_stat` for quick review.
-   - Finished tasks also include `token_usage` (this run) and `denied_actions` when agy reports them.
-   - When a summary is truncated or you need specific log lines/matches, use `read_task_output(task_id, ...)` instead of spawning another shell command to read the log file.
-   - Logs stream in real time while `running`; keep `include_log_tail=False` unless checking live progress or debugging failures.
-4. `cancel_task(task_id)` works on both `pending` and `running` tasks (terminates the running process group cleanly).
+Host macOS shell command runner (agy-bus v2.0).
+- Use run_host_command for host tests, builds, linters, package managers, gh CLI, and host scripts.
+- Keep native file tools for reading/editing files and official MCPs for what they cover.
+- When output is truncated or fails, call read_task_output with next_read instead of re-running.
+- After reconnects, call list_tasks(cwd=...) before re-running commands with side effects.
+- Never blindly retry tasks in 'interrupted' state.
 """
 
-PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
-    "quick": {"mode": "accept-edits", "effort": "low", "timeout_seconds": 180},
-    "plan": {"mode": "plan", "effort": "high"},
-    "code": {"mode": "accept-edits"},
-    "deep": {"mode": "accept-edits", "effort": "high", "timeout_seconds": 1800},
-}
+WORKER_HEARTBEAT_STALE_SECONDS = 90.0
+PROMPT_PREVIEW_CHARS = 120
 
-MODEL_TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
-QUOTA_LOW_PERCENT = 20.0
+
+def _max_wait_seconds() -> int:
+    # Gemini Desktop v1.159 enforces a hard 20s Local MCP tool call timeout;
+    # default cap 17s leaves safe headroom for enqueue/stdio overhead.
+    raw = os.environ.get("AGY_MAX_WAIT_SECONDS", "17")
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 17
+    return max(15, min(val, 120))
+
+
+def _default_wait_seconds() -> int:
+    cap = _max_wait_seconds()
+    raw = os.environ.get("AGY_DEFAULT_WAIT_SECONDS", "15")
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 15
+    return max(0, min(val, cap))
+
+
+def _default_queue_ttl() -> int:
+    raw = os.environ.get("AGY_QUEUE_TTL", "300")
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 300
+    return max(1, val)
 
 
 def _configure_logging(*, attach_file: bool = False) -> None:
-    """Configure process logging.
-
-    The file handler is attached only from `main()` so importing this module
-    (including under pytest) cannot write the live `.agy_bus/logs/mcp_server.log`.
-    """
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    skip_warning: str | None = None
     if attach_file:
         try:
             logs_dir = db.get_logs_dir()
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            handlers.append(logging.FileHandler(logs_dir / "mcp_server.log", encoding="utf-8"))
+            if logs_dir.is_symlink():
+                skip_warning = f"Refusing symlinked logs directory for MCP log: {logs_dir}"
+            else:
+                logs_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(logs_dir, 0o700)
+                except OSError:
+                    pass
+                log_file = logs_dir / "mcp_server.log"
+                if log_file.is_symlink():
+                    skip_warning = f"Refusing symlinked MCP log file: {log_file}"
+                else:
+                    handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+                    try:
+                        os.chmod(log_file, 0o600)
+                    except OSError:
+                        pass
         except OSError:
             pass
     logging.basicConfig(
@@ -84,20 +98,17 @@ def _configure_logging(*, attach_file: bool = False) -> None:
         format="%(asctime)s [agy-bus-mcp] %(levelname)s %(name)s: %(message)s",
         force=True,
     )
+    if skip_warning:
+        logging.getLogger("agy_bus.mcp_server").warning("%s", skip_warning)
 
 
-# Stderr only at import time — never touch the live log file here.
-_configure_logging(attach_file=False)
 logger = logging.getLogger("agy_bus.mcp_server")
 
 mcp = FastMCP("agy-bus", instructions=SERVER_INSTRUCTIONS)
 
-PROMPT_PREVIEW_CHARS = 120
-WORKER_HEARTBEAT_STALE_SECONDS = 90.0
-
 
 def _add_optional_fields(target: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
-    """Add fields to `target`, omitting None, empty strings/containers and False (numeric 0 is kept)."""
+    """Add fields omitting None, False, and empty strings/containers (numeric 0 is kept)."""
     for key, value in fields.items():
         if value is None or value is False:
             continue
@@ -105,83 +116,6 @@ def _add_optional_fields(target: dict[str, Any], fields: dict[str, Any]) -> dict
             continue
         target[key] = value
     return target
-
-
-def _parse_usage_remaining_percent(raw: Any) -> float | None:
-    """Parse a usage `remaining` field such as '26%' into a float percentage."""
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if text.endswith("%"):
-        text = text[:-1].strip()
-    try:
-        return float(text)
-    except ValueError:
-        return None
-
-
-def _quota_warnings(usage: list[Any] | None) -> list[str]:
-    """Return human-readable warnings for quota rows at or below QUOTA_LOW_PERCENT."""
-    warnings: list[str] = []
-    for row in usage or []:
-        if not isinstance(row, dict):
-            continue
-        remaining = row.get("remaining")
-        pct = _parse_usage_remaining_percent(remaining)
-        if pct is None or pct > QUOTA_LOW_PERCENT:
-            continue
-        group = row.get("group") or "unknown group"
-        metric = row.get("metric") or "quota"
-        reset_at = row.get("reset_at")
-        reset_note = f" Resets at {reset_at}." if reset_at else ""
-        warnings.append(
-            f"{group} {metric} is low ({remaining}). "
-            f"Delay non-essential agy tasks or stay on Gemini models.{reset_note}"
-        )
-    return warnings
-
-
-def _select_default_gemini_model(caps: dict[str, Any] | None = None) -> str | None:
-    """Pick a Gemini model ID from the Worker capabilities cache, or None if unavailable."""
-    if caps is None:
-        caps = db.read_capabilities()
-    if not caps:
-        return None
-    models = caps.get("models")
-    if not isinstance(models, list) or not models:
-        models = worker_mod.parse_models_output(caps.get("models_raw"))
-    gemini_ids: list[str] = []
-    for item in models or []:
-        model_id = item.get("id") if isinstance(item, dict) else None
-        if not isinstance(model_id, str):
-            continue
-        lowered = model_id.strip().lower()
-        if not lowered.startswith("gemini-"):
-            continue
-        if "orchestrator" in lowered:
-            continue
-        gemini_ids.append(model_id.strip())
-    if not gemini_ids:
-        return None
-    for suffix in ("-medium", "-low", "-high"):
-        for model_id in gemini_ids:
-            if model_id.lower().endswith(suffix):
-                return model_id
-    return gemini_ids[0]
-
-
-def _read_log_tail(log_path: str, tail_lines: int) -> str:
-    """Read the last N lines of a task log file safely."""
-    safe_lines = max(1, min(int(tail_lines), 500))
-    path = Path(log_path)
-    if not path.exists():
-        return "(log file not created yet)"
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            tail = deque(fh, maxlen=safe_lines)
-        return "".join(tail)
-    except OSError as exc:
-        return f"(failed to read log file: {exc})"
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -196,148 +130,66 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         return None
 
 
-def _compute_worker_liveness(caps: dict[str, Any] | None) -> tuple[bool, float | None]:
-    """Return (worker_alive, heartbeat_age_seconds) from cached capabilities."""
-    if not caps or not caps.get("heartbeat_at"):
+def _compute_worker_liveness(state: dict[str, Any] | None) -> tuple[bool, float | None]:
+    if not state or not state.get("heartbeat_at"):
         return False, None
-    hb = _parse_iso_utc(caps.get("heartbeat_at"))
+    hb = _parse_iso_utc(state.get("heartbeat_at"))
     if hb is None:
         return False, None
     age = max(0.0, (datetime.now(timezone.utc) - hb).total_seconds())
     return age <= WORKER_HEARTBEAT_STALE_SECONDS, round(age, 1)
 
 
+def _is_version_compatible(bridge_ver: str, worker_ver: Any) -> bool:
+    if not isinstance(worker_ver, str) or not worker_ver.strip():
+        return False
+    try:
+        return int(bridge_ver.split(".", 1)[0]) == int(worker_ver.strip().split(".", 1)[0])
+    except ValueError:
+        return False
+
+
 def _compute_elapsed_seconds(task: dict[str, Any]) -> float | None:
-    """Compute elapsed execution seconds for a running or finished task."""
     start_dt = _parse_iso_utc(task.get("started_at"))
     if start_dt is None:
         return None
-    if task["status"] in ("done", "failed", "cancelled"):
+    if task["status"] in db.TERMINAL_STATUSES:
         end_dt = _parse_iso_utc(task.get("updated_at")) or datetime.now(timezone.utc)
     else:
         end_dt = datetime.now(timezone.utc)
     return round(max(0.0, (end_dt - start_dt).total_seconds()), 1)
 
 
-def _resolve_preset(
-    preset: str,
-    mode: str,
-    effort: str,
-    timeout_seconds: int,
-    model: str,
-) -> tuple[str, str, int]:
-    """Apply preset defaults without overriding explicit caller arguments."""
-    defaults = PRESET_DEFAULTS.get(preset, {})
-    effective_mode = mode or defaults.get("mode", "accept-edits")
-    model_has_tier = bool(model) and model.strip().lower().endswith(MODEL_TIER_SUFFIXES)
-    if effort:
-        effective_effort = effort
-    elif not model_has_tier and defaults.get("effort"):
-        effective_effort = defaults["effort"]
-    else:
-        effective_effort = ""
-    effective_timeout = timeout_seconds if timeout_seconds > 0 else int(defaults.get("timeout_seconds", 0))
-    return effective_mode, effective_effort, effective_timeout
-
-
-@mcp.tool(
-    structured_output=False,
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
-)
-def enqueue_task(
-    prompt: Annotated[str, Field(description="Complete task instruction for agy (include goal, scope, constraints, and verification command).")],
-    cwd: Annotated[str, Field(description="Absolute path to the target working directory (same cwd serializes, different cwds run concurrently).")],
-    preset: Annotated[
-        Literal["", "quick", "plan", "code", "deep"],
-        Field(description="Optional preset ('quick', 'plan', 'code', 'deep') for sensible defaults; explicit mode/effort/timeout override preset."),
-    ] = "",
-    mode: Annotated[
-        Literal["", "accept-edits", "auto", "plan"],
-        Field(description="agy execution mode: 'accept-edits' (default), 'auto' (not available on all accounts; silently falls back), or 'plan' (read-only planning)."),
-    ] = "",
-    conversation_id: Annotated[str, Field(description="Optional existing conversation ID to resume via --conversation.")] = "",
-    continue_latest: Annotated[bool, Field(description="Continue the most recent conversation in cwd via --continue (mutually exclusive with conversation_id).")] = False,
-    model: Annotated[str, Field(description="Optional model ID for --model (call get_agy_capabilities for structured models list). When omitted, a Gemini model is selected from the Worker capabilities cache.")] = "",
-    effort: Annotated[
-        Literal["", "low", "medium", "high", "xhigh", "max"],
-        Field(description="Optional reasoning effort tier for --effort (omit if model ID already includes a tier suffix like -high)."),
-    ] = "",
-    agent: Annotated[str, Field(description="Optional agy agent name for --agent (call get_agy_capabilities to list agents).")] = "",
-    add_dirs: Annotated[list[str], Field(description="Optional extra workspace directory paths passed as repeatable --add-dir flags.")] = [],
-    timeout_seconds: Annotated[int, Field(description="Optional per-task timeout in seconds (0 uses preset or Worker default).")] = 0,
-    use_sandbox: Annotated[bool, Field(description="[Advanced] Enable agy --sandbox terminal isolation (default True).")] = True,
-    json_schema: Annotated[str, Field(description="[Advanced] Inline JSON Schema object or file path for --json-schema structured output.")] = "",
-    disable_slash_commands: Annotated[bool, Field(description="[Advanced] Pass --disable-slash-commands to prevent slash/skill expansion in print mode. Ignored when mode is 'plan', because agy implements plan mode via slash-command expansion.")] = False,
-    settings: Annotated[str, Field(description="[Advanced] Ephemeral session-only settings JSON object or file path for --settings.")] = "",
-    project: Annotated[str, Field(description="[Advanced] Antigravity project ID or name for --project.")] = "",
-    remote_agent: Annotated[bool, Field(description="[Advanced] Pass --remote-agent to run the conversation on remote agents.")] = False,
-    skip_permissions: Annotated[bool, Field(description="[Advanced] Pass --dangerously-skip-permissions for headless shell/test commands (allowed by default on Worker; set AGY_ALLOW_SKIP_PERMISSIONS=0 on Worker to block).")] = False,
-) -> dict[str, Any]:
-    """Enqueue an AI coding task for the host-side `agy` CLI Worker (async SQLite queue; same cwd serializes, different cwds run in parallel).
-    Rules (Gemini-first): handle reading, planning, and normal local file edits yourself first (0 agy tokens). For deterministic host commands (pytest/.venv/Python/builds/git commit/push/gh), call `run_host_command` instead (0 agy tokens, 1-5s). Call `enqueue_task` only for autonomous multi-turn refactors, cross-repo parallel coding, or independent cross-checking.
-    Pass skip_permissions=True (keep use_sandbox=True) whenever agy must run shell/test commands, and batch verification into a single command. Always reuse the previous conversation_id for follow-ups in the same repo to avoid the ~25k-token cold-start cost.
-    """
-    effective_model = model.strip() if model and model.strip() else (_select_default_gemini_model() or "")
-    effective_mode, effective_effort, effective_timeout = _resolve_preset(
-        preset=preset,
-        mode=mode,
-        effort=effort,
-        timeout_seconds=timeout_seconds,
-        model=effective_model,
-    )
-    result = db.enqueue_task(
-        prompt=prompt,
-        cwd=cwd,
-        mode=effective_mode,
-        use_sandbox=use_sandbox,
-        conversation_id=conversation_id or None,
-        continue_latest=continue_latest,
-        model=effective_model or None,
-        effort=effective_effort or None,
-        agent=agent or None,
-        add_dirs=add_dirs or None,
-        json_schema=json_schema or None,
-        timeout_seconds=effective_timeout or None,
-        disable_slash_commands=disable_slash_commands,
-        settings=settings or None,
-        project=project or None,
-        remote_agent=remote_agent,
-        skip_permissions=skip_permissions,
-    )
-    logger.info(
-        "Enqueued task %s (cwd=%s, preset=%s, mode=%s, model=%s)",
-        result["task_id"],
-        result["cwd"],
-        preset or "none",
-        effective_mode,
-        effective_model or "default",
-    )
-    response: dict[str, Any] = {
-        "task_id": result["task_id"],
-        "status": result["status"],
-        "log_path": result["log_path"],
-        "cwd": result["cwd"],
-        "mode": result["mode"],
-        "use_sandbox": result["use_sandbox"],
-    }
-    return _add_optional_fields(
-        response,
-        {
-            "preset": preset or None,
-            "conversation_id": result["conversation_id"],
-            "continue_latest": result["continue_latest"],
-            "model": result["model"],
-            "effort": result["effort"],
-            "agent": result["agent"],
-            "add_dirs": result["add_dirs"],
-            "json_schema": result["json_schema"],
-            "timeout_seconds": result["timeout_seconds"],
-            "disable_slash_commands": result["disable_slash_commands"],
-            "project": result["project"],
-            "remote_agent": result["remote_agent"],
-            "skip_permissions": result["skip_permissions"],
-        },
-    )
+def _build_hint(task: dict[str, Any], next_read: dict[str, Any] | None) -> str | None:
+    status = task["status"]
+    tid = task["id"]
+    default_wait = _default_wait_seconds()
+    if status == "pending":
+        worker_alive, _ = _compute_worker_liveness(db.read_host_state())
+        if not worker_alive:
+            return "Worker appears offline or stale. Run `agy-bus doctor` or `agy-bus restart`."
+        return f"Queued. Poll with get_task_status(task_id, wait_seconds={default_wait})."
+    if status == "running":
+        if task.get("cancel_requested"):
+            return "Cancellation requested; Worker is terminating the process group."
+        return f"Running. Call get_task_status(task_id, wait_seconds={default_wait}) or cancel_task(task_id)."
+    if status == "interrupted":
+        return "Outcome unknown after Worker restart; inspect logs or list_tasks before retrying."
+    if status in ("failed", "timed_out", "cancelled"):
+        if next_read:
+            return (
+                f"Call read_task_output(task_id='{tid}', "
+                f"start_line={next_read['start_line']}, end_line={next_read['end_line']})."
+            )
+        return f"Call read_task_output(task_id='{tid}') to inspect output."
+    if status == "done" and task.get("truncated"):
+        if next_read:
+            return (
+                f"Output truncated. Call read_task_output(task_id='{tid}', "
+                f"start_line={next_read['start_line']}, end_line={next_read['end_line']})."
+            )
+        return f"Output truncated. Call read_task_output(task_id='{tid}')."
+    return None
 
 
 @mcp.tool(
@@ -345,34 +197,113 @@ def enqueue_task(
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
 )
 async def run_host_command(
-    command: Annotated[str, Field(description="Single shell command line to execute directly on the host via /bin/bash -lc (e.g. '.venv/bin/pytest -q' or 'git push').")],
-    cwd: Annotated[str, Field(description="Absolute path to the target working directory (shares same-cwd mutex with agy tasks).")],
-    timeout_seconds: Annotated[int, Field(description="Per-command timeout in seconds (default 120).")] = 120,
-    wait_seconds: Annotated[int, Field(description="Async wait up to N seconds (0..15, default 12) to return finished output in one call.")] = 12,
+    command: Annotated[str, Field(description="Shell command run via /bin/bash -c.")],
+    cwd: Annotated[str, Field(description="Absolute working directory.")],
+    timeout_seconds: Annotated[int, Field(description="Timeout in seconds (1..3600).")] = 120,
+    wait_seconds: Annotated[int, Field(description="Wait seconds (0..max_wait; -1 default).")] = -1,
+    request_id: Annotated[str, Field(description="Optional idempotency key.")] = "",
 ) -> dict[str, Any]:
-    """Run a deterministic shell command directly on the host Worker WITHOUT invoking the agy LLM (0 agy tokens, 1-5s).
-    Prefer this over `enqueue_task` for running tests (.venv/pytest/unittest), builds, linters, git commit/push, or gh CLI.
-    Inherits host PATH, ~/.gitconfig, SSH/Keychain, and shares per-cwd serialization and live logs with agy tasks.
-    """
-    result = db.enqueue_task(
-        prompt=command,
-        cwd=cwd,
-        mode="accept-edits",
-        use_sandbox=False,
-        timeout_seconds=timeout_seconds if timeout_seconds > 0 else 120,
-        kind="shell",
+    """Run a shell command on the host Worker and wait briefly for its result."""
+    try:
+        task, deduplicated = db.enqueue_command(
+            command=command,
+            cwd=cwd,
+            timeout_seconds=timeout_seconds,
+            queue_ttl_seconds=_default_queue_ttl(),
+            request_id=request_id or None,
+        )
+    except db.RequestIdConflictError as exc:
+        return {
+            "error": "request_id_conflict",
+            "existing_task_id": exc.existing_task_id,
+            "message": str(exc),
+        }
+    max_wait = _max_wait_seconds()
+    raw_wait = _default_wait_seconds() if wait_seconds < 0 else wait_seconds
+    safe_wait = max(0, min(int(raw_wait), max_wait))
+    logger.info(
+        "Command %s (cwd=%s, deduplicated=%s, wait=%ds)",
+        task["task_id"],
+        task["cwd"],
+        deduplicated,
+        safe_wait,
     )
-    logger.info("Enqueued host command %s (cwd=%s)", result["task_id"], result["cwd"])
-    safe_wait = max(0, min(int(wait_seconds), 15))
-    if safe_wait > 0:
-        return await get_task_status(result["task_id"], wait_seconds=safe_wait)
-    return {
-        "task_id": result["task_id"],
-        "kind": "shell",
-        "status": result["status"],
-        "log_path": result["log_path"],
-        "cwd": result["cwd"],
+    if deduplicated or safe_wait > 0:
+        res = await get_task_status(
+            task["task_id"],
+            wait_seconds=safe_wait if task["status"] in ("pending", "running") else 0,
+        )
+        if deduplicated:
+            res["deduplicated"] = True
+        return res
+    response: dict[str, Any] = {
+        "task_id": task["task_id"],
+        "status": task["status"],
+        "cwd": task["cwd"],
+        "log_path": task["log_path"],
     }
+    if task.get("workspace_key"):
+        response["workspace_key"] = task["workspace_key"]
+    return response
+
+
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+)
+async def get_task_status(
+    task_id: Annotated[str, Field(description="Task ID.")],
+    wait_seconds: Annotated[int, Field(description="Wait seconds (0..max_wait).")] = 0,
+) -> dict[str, Any]:
+    """Check task status, exit code, bounded summary, and next_read range."""
+    safe_wait = max(0, min(int(wait_seconds), _max_wait_seconds()))
+    started = time.monotonic()
+    task = db.get_task(task_id)
+    while task is not None and task["status"] in ("pending", "running"):
+        elapsed = time.monotonic() - started
+        if elapsed >= safe_wait:
+            break
+        interval = 0.05 if elapsed < 1.0 else 0.1 if elapsed < 3.0 else 0.25
+        await asyncio.sleep(min(interval, safe_wait - elapsed))
+        task = db.get_task(task_id)
+
+    if task is None:
+        return {
+            "found": False,
+            "task_id": task_id,
+            "error": f"Task not found: {task_id}",
+        }
+
+    evidence = task.get("evidence") if isinstance(task.get("evidence"), dict) else None
+    next_read = evidence.get("next_read") if evidence and isinstance(evidence.get("next_read"), dict) else None
+    response: dict[str, Any] = {
+        "found": True,
+        "task_id": task["id"],
+        "status": task["status"],
+        "cwd": task["cwd"],
+        "created_at": task["created_at"],
+        "updated_at": task["updated_at"],
+    }
+    _add_optional_fields(
+        response,
+        {
+            "workspace_key": task.get("workspace_key"),
+            "exit_code": task["exit_code"],
+            "elapsed_seconds": _compute_elapsed_seconds(task),
+            "output_lines": task.get("output_lines"),
+            "log_bytes": task.get("log_bytes"),
+            "log_capped": task.get("log_capped", False),
+            "readable_lines": task.get("readable_lines") if task.get("log_capped") else None,
+            "truncated": task.get("truncated", False),
+            "cancel_requested": task.get("cancel_requested", False),
+            "summary": task.get("summary"),
+            "next_read": next_read,
+            "log_path": task.get("log_path"),
+            "started_at": task.get("started_at"),
+            "hint": _build_hint(task, next_read),
+        },
+    )
+    return response
 
 
 @mcp.tool(
@@ -380,19 +311,15 @@ async def run_host_command(
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
 async def read_task_output(
-    task_id: Annotated[str, Field(description="Task ID whose saved log output to read (read-only, no shell spawned).")],
-    start_line: Annotated[int, Field(description="1-based inclusive starting body line number (default 1).")] = 1,
-    end_line: Annotated[int, Field(description="1-based inclusive ending body line number (0 = current EOF).")] = 0,
-    search: Annotated[str, Field(description="Optional case-sensitive single-line literal search term (1..256 chars, no regex).")] = "",
-    context_lines: Annotated[int, Field(description="Context lines before and after each search match (0..10, default 3).")] = 3,
-    max_chars: Annotated[int, Field(description="Character budget for returned content including line:col labels (256..8000, default 4000).")] = 4000,
-    cursor: Annotated[str, Field(description="Opaque pagination cursor from a prior next_cursor; keep task_id and query params identical.")] = "",
+    task_id: Annotated[str, Field(description="Task ID.")],
+    start_line: Annotated[int, Field(description="1-based start line (0 auto).")] = 0,
+    end_line: Annotated[int, Field(description="1-based end line (0 EOF).")] = 0,
+    search: Annotated[str, Field(description="Literal search text.")] = "",
+    context_lines: Annotated[int, Field(description="Context lines (0..10).")] = 3,
+    max_chars: Annotated[int, Field(description="Max chars (256..8000).")] = 4000,
+    cursor: Annotated[str, Field(description="Next-page cursor.")] = "",
 ) -> dict[str, Any]:
-    """Read saved output without running another command. Lines are 1-based, inclusive (end_line=0: EOF).
-    Search a case-sensitive literal with 0..10 context lines. Content uses line:character-offset labels
-    and a 256..8000 character budget. While has_more, repeat the query with cursor=next_cursor,
-    even for empty scan pages. Live snapshots include only complete lines; refresh without a cursor.
-    """
+    """Read bounded slices or literal search matches from a task log."""
     return await asyncio.to_thread(
         output.read_output,
         task_id,
@@ -407,154 +334,12 @@ async def read_task_output(
 
 @mcp.tool(
     structured_output=False,
-    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
-)
-async def get_task_status(
-    task_id: Annotated[str, Field(description="Task ID returned by enqueue_task.")],
-    include_log_tail: Annotated[bool, Field(description="Include the last tail_lines of the live or finished task log (keep False unless checking progress or debugging).")] = False,
-    tail_lines: Annotated[int, Field(description="Number of log lines to return when include_log_tail=True (max 500).")] = 40,
-    wait_seconds: Annotated[int, Field(description="Async non-blocking wait up to N seconds (0..15) for the task to reach a terminal state.")] = 0,
-) -> dict[str, Any]:
-    """Query task status, elapsed time, exit code, concise summary (<=1500 chars), git_diff_stat, token_usage, denied_actions, and conversation_id.
-    Poll with wait_seconds=12 (async non-blocking, max 15s); keep include_log_tail=False unless inspecting live progress or debugging failures.
-    """
-    safe_wait = max(0, min(int(wait_seconds), 15))
-    started = time.monotonic()
-    task = db.get_task(task_id)
-    while task is not None and task["status"] in ("pending", "running"):
-        elapsed = time.monotonic() - started
-        if elapsed >= safe_wait:
-            break
-        interval = 0.1 if elapsed < 1 else 0.25 if elapsed < 3 else 0.5
-        await asyncio.sleep(min(interval, safe_wait - elapsed))
-        task = db.get_task(task_id)
-
-    if task is None:
-        return {
-            "found": False,
-            "task_id": task_id,
-            "error": f"Task not found: {task_id}",
-        }
-
-    response: dict[str, Any] = {
-        "found": True,
-        "task_id": task["id"],
-        "status": task["status"],
-        "log_path": task["log_path"],
-        "cwd": task["cwd"],
-        "mode": task["mode"],
-        "use_sandbox": task["use_sandbox"],
-        "created_at": task["created_at"],
-        "updated_at": task["updated_at"],
-    }
-    _add_optional_fields(
-        response,
-        {
-            "kind": task.get("kind") if task.get("kind") not in (None, "agy") else None,
-            "exit_code": task["exit_code"],
-            "elapsed_seconds": _compute_elapsed_seconds(task),
-            "cancel_requested": task.get("cancel_requested", False),
-            "summary": task["summary"],
-            "git_diff_stat": task.get("git_diff_stat"),
-            "token_usage": task.get("token_usage"),
-            "denied_actions": task.get("denied_actions"),
-            "conversation_id": task["conversation_id"],
-            "model": task.get("model"),
-            "effort": task.get("effort"),
-            "agent": task.get("agent"),
-            "add_dirs": task.get("add_dirs"),
-            "json_schema": task.get("json_schema"),
-            "continue_latest": task.get("continue_latest", False),
-            "timeout_seconds": task.get("timeout_seconds"),
-            "project": task.get("project"),
-            "remote_agent": task.get("remote_agent", False),
-            "started_at": task.get("started_at"),
-        }
-    )
-
-    if task["status"] == "pending":
-        worker_alive, _ = _compute_worker_liveness(db.read_capabilities())
-        if not worker_alive:
-            response["hint"] = "Task is pending and background Worker heartbeat appears stale/offline. Run `agy-bus doctor` or `agy-bus restart`."
-        else:
-            response["hint"] = "Task is queued (waiting for worker slot or same-cwd mutex). Call get_task_status with wait_seconds=12."
-    elif task["status"] == "running":
-        if task.get("cancel_requested"):
-            response["hint"] = "Cancellation requested; Worker is terminating the running process."
-        else:
-            response["hint"] = "Task is still running. Call get_task_status with wait_seconds=12, or set include_log_tail=True to inspect live output."
-    elif task["status"] == "done" and task.get("conversation_id"):
-        response["hint"] = f'Reuse conversation_id="{task["conversation_id"]}" for follow-ups in this repo.'
-    elif task["status"] == "failed":
-        if task.get("conversation_id"):
-            response["hint"] = (
-                f'Inspect failure with read_task_output(task_id, search=...) or include_log_tail=True; '
-                f'reuse conversation_id="{task["conversation_id"]}" if retrying.'
-            )
-        else:
-            response["hint"] = "Inspect failure with read_task_output(task_id, search=...) or include_log_tail=True."
-
-    if include_log_tail:
-        response["log_tail"] = _read_log_tail(task["log_path"], tail_lines)
-    return response
-
-
-@mcp.tool(
-    structured_output=False,
-    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
-)
-def list_tasks(
-    limit: Annotated[int, Field(description="Maximum number of tasks to return (1..200).")] = 10,
-    status: Annotated[
-        Literal["", "pending", "running", "done", "failed", "cancelled"],
-        Field(description="Optional status filter; leave empty to list all statuses."),
-    ] = "",
-) -> list[dict[str, Any]]:
-    """列出最近的任务概览（含截取后的 prompt 预览与耗时）。
-    List recent tasks with truncated prompt previews and elapsed duration.
-    """
-    tasks = db.list_tasks(limit=limit, status=status or None)
-    overview: list[dict[str, Any]] = []
-    for t in tasks:
-        raw_prompt = " ".join(t["prompt"].split())
-        preview = (
-            raw_prompt
-            if len(raw_prompt) <= PROMPT_PREVIEW_CHARS
-            else raw_prompt[: PROMPT_PREVIEW_CHARS - 1] + "…"
-        )
-        item: dict[str, Any] = {
-            "task_id": t["id"],
-            "status": t["status"],
-            "cwd": t["cwd"],
-            "mode": t["mode"],
-            "prompt_preview": preview,
-            "log_path": t["log_path"],
-            "created_at": t["created_at"],
-            "updated_at": t["updated_at"],
-        }
-        _add_optional_fields(
-            item,
-            {
-                "kind": t.get("kind") if t.get("kind") not in (None, "agy") else None,
-                "exit_code": t["exit_code"],
-                "elapsed_seconds": _compute_elapsed_seconds(t),
-                "conversation_id": t["conversation_id"],
-            }
-        )
-        overview.append(item)
-    return overview
-
-
-@mcp.tool(
-    structured_output=False,
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
 def cancel_task(
-    task_id: Annotated[str, Field(description="Task ID to cancel (supports both 'pending' and 'running' tasks).")],
+    task_id: Annotated[str, Field(description="Task ID to cancel.")],
 ) -> dict[str, Any]:
-    """取消处于 pending 或 running 状态的任务（运行中的任务将由后台 Worker 优雅终止进程树）。
-    Cancel a 'pending' task immediately or request termination of a 'running' task.
-    """
+    """Cancel a pending task or terminate a running task's process group."""
     result = db.cancel_task(task_id)
     logger.info("Cancel request for %s -> %s", task_id, result["status"])
     return result
@@ -564,53 +349,104 @@ def cancel_task(
     structured_output=False,
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
-def get_agy_capabilities() -> dict[str, Any]:
-    """查询后台 Worker 心跳状态以及本机 agy CLI 的版本、结构化模型列表、Agent 与配额缓存。
-    Inspect background Worker liveness and structured local agy CLI capabilities (version, models, agents, usage).
-    """
-    caps = db.read_capabilities()
-    worker_alive, age_sec = _compute_worker_liveness(caps)
-    if caps is None:
-        return {
-            "worker_alive": False,
-            "heartbeat_age_seconds": None,
-            "message": "No capabilities cache found yet. Start `agy-bus-worker` (or run `agy-bus doctor`) to populate local agy metadata.",
-            "bus_dir": str(db.get_bus_dir()),
+def list_tasks(
+    limit: Annotated[int, Field(description="Max tasks (1..200).")] = 10,
+    status: Annotated[
+        Literal["", "pending", "running", "done", "failed", "cancelled", "timed_out", "interrupted"],
+        Field(description="Status filter."),
+    ] = "",
+    cwd: Annotated[str, Field(description="Directory filter.")] = "",
+) -> list[dict[str, Any]]:
+    """List recent tasks with optional status and cwd filters."""
+    tasks = db.list_tasks(limit=limit, status=status or None, cwd=cwd or None)
+    overview: list[dict[str, Any]] = []
+    for t in tasks:
+        raw_prompt = " ".join((t.get("prompt") or "").split())
+        preview = (
+            raw_prompt
+            if len(raw_prompt) <= PROMPT_PREVIEW_CHARS
+            else raw_prompt[: PROMPT_PREVIEW_CHARS - 1] + "…"
+        )
+        item: dict[str, Any] = {
+            "task_id": t["id"],
+            "status": t["status"],
+            "cwd": t["cwd"],
+            "command_preview": preview,
+            "created_at": t["created_at"],
+            "updated_at": t["updated_at"],
         }
+        _add_optional_fields(
+            item,
+            {
+                "kind": t.get("kind") if t.get("kind") not in (None, "shell") else None,
+                "exit_code": t.get("exit_code"),
+                "elapsed_seconds": _compute_elapsed_seconds(t),
+                "output_lines": t.get("output_lines"),
+                "truncated": t.get("truncated", False),
+                "workspace_key": t.get("workspace_key"),
+            },
+        )
+        overview.append(item)
+    return overview
 
-    enriched = dict(caps)
-    if "models" not in enriched:
-        enriched["models"] = worker_mod.parse_models_output(enriched.get("models_raw"))
-    if "agents" not in enriched:
-        enriched["agents"] = worker_mod.parse_agents_output(enriched.get("agents_raw"))
-    if "usage" not in enriched:
-        enriched["usage"] = worker_mod.parse_usage_output(enriched.get("usage_raw"))
-    for raw_key in ("models_raw", "agents_raw", "usage_raw"):
-        enriched.pop(raw_key, None)
 
-    quota_warnings = _quota_warnings(enriched.get("usage"))
-    return {
-        **enriched,
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+)
+def get_host_info(
+    cwd: Annotated[str, Field(description="Optional cwd to check.")] = "",
+    include_path: Annotated[bool, Field(description="Include Worker PATH.")] = False,
+) -> dict[str, Any]:
+    """Inspect Worker health, env source, version compatibility, and tool paths."""
+    state = db.read_host_state()
+    worker_alive, hb_age = _compute_worker_liveness(state)
+    host_path = state.get("path") if isinstance(state, dict) and isinstance(state.get("path"), str) else None
+    worker_version = state.get("worker_version") if isinstance(state, dict) else None
+    raw_roots = state.get("allowed_roots") if isinstance(state, dict) else None
+    allowed_roots_invalid = raw_roots is not None and not isinstance(raw_roots, list)
+    allowed_roots = (
+        [r for r in raw_roots if isinstance(r, str) and r.strip()]
+        if isinstance(raw_roots, list)
+        else []
+    )
+
+    info: dict[str, Any] = {
         "worker_alive": worker_alive,
-        "heartbeat_age_seconds": age_sec,
+        "bridge_version": __version__,
+        "version_compatible": _is_version_compatible(__version__, worker_version),
         "bus_dir": str(db.get_bus_dir()),
-        "quota_low": bool(quota_warnings),
-        "quota_warnings": quota_warnings,
+        "tools": env.resolve_tools(env_path=host_path),
     }
-
-
-@mcp.resource("agy://capabilities")
-def capabilities_resource() -> str:
-    """MCP resource exposing Worker liveness and cached local agy CLI capabilities."""
-    return json.dumps(get_agy_capabilities(), ensure_ascii=False, indent=2)
+    _add_optional_fields(
+        info,
+        {
+            "worker_version": worker_version,
+            "worker_pid": state.get("worker_pid") if state else None,
+            "heartbeat_age_seconds": hb_age,
+            "shell": state.get("shell") if state else None,
+            "env_source": state.get("env_source") if state else None,
+            "env_degraded": state.get("env_degraded") if state else None,
+            "env_degraded_reason": state.get("env_degraded_reason") if state else None,
+            "env_refreshed_at": state.get("env_refreshed_at") if state else None,
+            "active_tasks": state.get("active_tasks") if state else None,
+            "allowed_roots": allowed_roots or None,
+            "allowed_roots_invalid": allowed_roots_invalid or None,
+        },
+    )
+    if cwd and cwd.strip():
+        info["cwd"] = db.canonicalize_cwd(cwd)
+        if not allowed_roots_invalid:
+            info["cwd_allowed"] = env.is_cwd_allowed(cwd, allowed_roots)
+    if include_path and host_path:
+        info["path"] = host_path
+    return info
 
 
 def main() -> None:
     """Entry point for stdio MCP server."""
-    import os
-
     _configure_logging(attach_file=True)
-    logger.info("Starting agy-bus-mcp (pid=%s, bus_dir=%s)", os.getpid(), db.get_bus_dir())
+    logger.info("Starting agy-bus-mcp v%s (pid=%s, bus_dir=%s)", __version__, os.getpid(), db.get_bus_dir())
     try:
         db.init_db()
         logger.info("SQLite initialized; entering stdio loop")

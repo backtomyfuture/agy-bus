@@ -1,68 +1,52 @@
-"""Background concurrent worker for agy-bus.
+"""Single-instance background host command worker for agy-bus.
 
-Polls the SQLite queue, spawns `agy` CLI subprocesses concurrently across
-different working directories (while serializing tasks targeting the same cwd),
-streams logs in real time, supports cancelling running tasks cleanly, collects
-git diff summaries, writes concise summaries back to SQLite, and maintains a
-cached `capabilities.json` (agy version, structured models/agents/usage, heartbeat).
-
-Designed for macOS (compatible with POSIX environments).
+Polls the SQLite WAL queue, serializes tasks per Git worktree root while
+running distinct workspaces concurrently, enforces a deterministic three-tier
+environment via `/bin/bash -c`, streams bounded logs to disk, supports clean
+process-group cancellation and timeouts, and publishes `host_state.json`.
 """
 
 from __future__ import annotations
 
-import json
+import errno
+import fcntl
 import logging
 import os
 import platform
-import shutil
+import select
 import signal
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
 
-from agy_bus import db, output
+from agy_bus import __version__, db, env, output
 
-logging.basicConfig(
-    level=logging.INFO,
-    stream=sys.stderr,
-    format="%(asctime)s [agy-bus-worker] %(levelname)s: %(message)s",
-)
+def _configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        stream=sys.stderr,
+        format="%(asctime)s [agy-bus-worker] %(levelname)s: %(message)s",
+        force=True,
+    )
+
+
 logger = logging.getLogger("agy_bus.worker")
 
-
-def _default_agy_bin() -> str:
-    found = shutil.which("agy")
-    if found:
-        return found
-    home = Path.home()
-    candidates = (
-        Path("/opt/homebrew/bin/agy"),
-        Path("/usr/local/bin/agy"),
-        home / ".local" / "bin" / "agy",
-    )
-    for candidate in candidates:
-        if candidate.exists():
-            return str(candidate)
-    return "agy"
-
-
-DEFAULT_AGY_BIN = _default_agy_bin()
-DEFAULT_POLL_INTERVAL = 1.5
+DEFAULT_POLL_INTERVAL = 0.5
 DEFAULT_MAX_WORKERS = 2
-DEFAULT_TASK_TIMEOUT = 1800
-DEFAULT_CAPABILITIES_INTERVAL = 600.0
+DEFAULT_TASK_TIMEOUT = 120
+DEFAULT_QUEUE_TTL = 300
+DEFAULT_NOTIFY_MIN_SECONDS = 25.0
 DEFAULT_HEARTBEAT_INTERVAL = 20.0
 DEFAULT_PRUNE_INTERVAL = 86400.0
 DEFAULT_RETENTION_DAYS = 14
 DEFAULT_RETENTION_MIN = 50
-MAX_SUMMARY_CHARS = 1500
-MAX_GIT_DIFF_CHARS = 600
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
@@ -75,14 +59,16 @@ def _env_bool(name: str, default: bool = True) -> bool:
 @dataclass
 class WorkerConfig:
     bus_dir: Path
-    agy_bin: str = DEFAULT_AGY_BIN
     poll_interval: float = DEFAULT_POLL_INTERVAL
     max_workers: int = DEFAULT_MAX_WORKERS
     task_timeout: int = DEFAULT_TASK_TIMEOUT
+    queue_ttl: int = DEFAULT_QUEUE_TTL
+    max_log_bytes: int = output.DEFAULT_MAX_LOG_BYTES
     notify: bool = True
-    allow_skip_permissions: bool = True
+    notify_min_seconds: float = DEFAULT_NOTIFY_MIN_SECONDS
     allow_host_commands: bool = True
-    capabilities_interval: float = DEFAULT_CAPABILITIES_INTERVAL
+    allowed_roots: list[str] = field(default_factory=list)
+    skip_shell_probe: bool = False
     heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL
     prune_interval: float = DEFAULT_PRUNE_INTERVAL
     retention_days: int = DEFAULT_RETENTION_DAYS
@@ -92,467 +78,130 @@ class WorkerConfig:
     def from_env(cls) -> "WorkerConfig":
         return cls(
             bus_dir=db.get_bus_dir(),
-            agy_bin=os.environ.get("AGY_BIN", DEFAULT_AGY_BIN),
-            poll_interval=max(0.1, float(os.environ.get("AGY_POLL_INTERVAL", str(DEFAULT_POLL_INTERVAL)))),
+            poll_interval=max(0.05, float(os.environ.get("AGY_POLL_INTERVAL", str(DEFAULT_POLL_INTERVAL)))),
             max_workers=max(1, int(os.environ.get("AGY_MAX_WORKERS", str(DEFAULT_MAX_WORKERS)))),
             task_timeout=max(1, int(os.environ.get("AGY_TASK_TIMEOUT", str(DEFAULT_TASK_TIMEOUT)))),
+            queue_ttl=max(1, int(os.environ.get("AGY_QUEUE_TTL", str(DEFAULT_QUEUE_TTL)))),
+            max_log_bytes=max(
+                1024,
+                int(os.environ.get("AGY_MAX_LOG_BYTES", str(output.DEFAULT_MAX_LOG_BYTES))),
+            ),
             notify=_env_bool("AGY_NOTIFY", default=True),
-            allow_skip_permissions=_env_bool("AGY_ALLOW_SKIP_PERMISSIONS", default=True),
+            notify_min_seconds=max(
+                0.0,
+                float(os.environ.get("AGY_NOTIFY_MIN_SECONDS", str(DEFAULT_NOTIFY_MIN_SECONDS))),
+            ),
             allow_host_commands=_env_bool("AGY_ALLOW_HOST_COMMANDS", default=True),
-            capabilities_interval=max(
-                30.0,
-                float(os.environ.get("AGY_CAPABILITIES_INTERVAL", str(DEFAULT_CAPABILITIES_INTERVAL))),
+            allowed_roots=env.parse_allowed_roots(os.environ.get("AGY_ALLOWED_ROOTS")),
+            skip_shell_probe=_env_bool("AGY_SKIP_SHELL_PROBE", default=False),
+            heartbeat_interval=max(
+                1.0,
+                float(os.environ.get("AGY_HEARTBEAT_INTERVAL", str(DEFAULT_HEARTBEAT_INTERVAL))),
             ),
             retention_days=max(0, int(os.environ.get("AGY_RETENTION_DAYS", str(DEFAULT_RETENTION_DAYS)))),
             retention_min=max(0, int(os.environ.get("AGY_RETENTION_MIN", str(DEFAULT_RETENTION_MIN)))),
         )
 
 
-def truncate_summary(text: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
-    """Trim whitespace and truncate summary cleanly within max_chars."""
-    cleaned = text.strip()
-    if len(cleaned) <= max_chars:
-        return cleaned
-    suffix = "\n...[truncated; see log_path for full output]"
-    budget = max(0, max_chars - len(suffix))
-    return cleaned[:budget].rstrip() + suffix
+def acquire_worker_lock(bus_dir: str | Path | None = None) -> IO[str]:
+    """Acquire an exclusive non-blocking flock on worker.lock or raise RuntimeError."""
+    lock_path = db.get_worker_lock_path(bus_dir)
+    db._ensure_private_dir(lock_path.parent)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fh = os.fdopen(fd, "r+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        fh.close()
+        raise RuntimeError(f"Another agy-bus worker already holds lock {lock_path}") from exc
+    try:
+        os.chmod(lock_path, 0o600)
+    except OSError:
+        pass
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()}\n")
+    fh.flush()
+    return fh
 
 
-def _extract_conversation_id(obj: Any) -> str | None:
-    """Recursively look for conversation/session ID fields in a JSON object."""
-    if not isinstance(obj, dict):
+def release_worker_lock(fh: IO[str] | None) -> None:
+    """Release and close the single-instance worker lock file handle."""
+    if fh is None:
+        return
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        fh.close()
+    except OSError:
+        pass
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
         return None
-    for key in ("conversation_id", "conversationId", "session_id", "sessionId"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    for nested_key in ("metadata", "meta", "result", "data", "session"):
-        nested = obj.get(nested_key)
-        if isinstance(nested, dict):
-            found = _extract_conversation_id(nested)
-            if found:
-                return found
-    return None
-
-
-def _extract_summary_text(obj: Any) -> str | None:
-    """Extract human-readable summary text from a parsed JSON response object."""
-    if not isinstance(obj, dict):
+    try:
+        dt = datetime.fromisoformat(str(raw))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
         return None
-    for key in ("result", "response", "output", "text", "summary", "message", "content", "error"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-        if isinstance(val, dict):
-            nested = _extract_summary_text(val)
-            if nested:
-                return nested
-        if isinstance(val, list):
-            parts: list[str] = []
-            for item in val:
-                if isinstance(item, str) and item.strip():
-                    parts.append(item.strip())
-                elif isinstance(item, dict):
-                    part = _extract_summary_text(item)
-                    if part:
-                        parts.append(part)
-            if parts:
-                return "\n".join(parts)
-    return None
 
 
-def parse_agy_output(stdout: str, stderr: str) -> tuple[str | None, str]:
-    """Parse agy stdout/stderr supporting single JSON, NDJSON, and plain-text fallback.
+def _leader_exited_no_reap(proc: subprocess.Popen[bytes]) -> bool:
+    """Check whether proc exited; uses non-reaping waitid where available (Linux).
 
-    Returns:
-        (conversation_id, truncated_summary)
+    Note: macOS Python lacks os.waitid and falls back to proc.poll(), which reaps the
+    leader; the group itself stays valid while any member lives, though a negligible
+    PID-reuse race exists if the entire group already exited before the final killpg.
     """
-    conv_id: str | None = None
-    summary_text: str | None = None
-    stripped = stdout.strip()
-
-    if stripped:
-        # 1. Try parsing the entire stdout as a single JSON object.
+    if hasattr(os, "waitid"):
         try:
-            parsed = json.loads(stripped)
-            if isinstance(parsed, dict):
-                conv_id = _extract_conversation_id(parsed)
-                summary_text = _extract_summary_text(parsed) or json.dumps(parsed, ensure_ascii=False)
-        except json.JSONDecodeError:
-            # 2. Try NDJSON (stream-json): scan lines, capture the latest conversation_id
-            #    and latest non-empty text/result so trailing stats/done events don't mask summary.
-            last_obj: dict[str, Any] | None = None
-            last_text: str | None = None
-            for line in stripped.splitlines():
-                line_s = line.strip()
-                if not line_s or not line_s.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(line_s)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    last_obj = obj
-                    found_id = _extract_conversation_id(obj)
-                    if found_id:
-                        conv_id = found_id
-                    found_text = _extract_summary_text(obj)
-                    if found_text:
-                        last_text = found_text
-            if last_text:
-                summary_text = last_text
-            elif last_obj is not None:
-                summary_text = json.dumps(last_obj, ensure_ascii=False)
-
-    # 3. Plain-text fallback
-    if not summary_text:
-        if stripped:
-            summary_text = stripped
-        elif stderr.strip():
-            summary_text = stderr.strip()
-        else:
-            summary_text = "(no output)"
-
-    return conv_id, truncate_summary(summary_text, MAX_SUMMARY_CHARS)
+            res = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            return res is not None
+        except ChildProcessError:
+            return True
+        except OSError:
+            pass
+    return proc.poll() is not None
 
 
-USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "total_tokens")
-
-
-def _iter_json_lines(stdout: str) -> Any:
-    for line in stdout.splitlines():
-        line_s = line.strip()
-        if not line_s.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line_s)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            yield obj
-
-
-def parse_run_stats(stdout: str) -> tuple[dict[str, int] | None, list[str]]:
-    """Extract this run's agy token usage and auto-denied tool actions from stream-json output.
-
-    agy reports cumulative conversation usage on the final `result` event, so for resumed
-    conversations the per-run cost is the sum of usage on this run's finished steps.
-    """
-    step_total = dict.fromkeys(USAGE_KEYS, 0)
-    has_steps = False
-    result_usage: dict[str, int] | None = None
-    denied: list[str] = []
-    for obj in _iter_json_lines(stdout):
-        step = obj.get("step_update")
-        if isinstance(step, dict) and step.get("state") == "DONE" and isinstance(step.get("usage"), dict):
-            has_steps = True
-            for key in USAGE_KEYS:
-                step_total[key] += int(step["usage"].get(key) or 0)
-        result = obj.get("result")
-        if obj.get("event") == "result" and isinstance(result, dict):
-            if isinstance(result.get("usage"), dict):
-                result_usage = {key: int(result["usage"].get(key) or 0) for key in USAGE_KEYS}
-            for item in result.get("denied_actions") or ():
-                if isinstance(item, dict) and item.get("action"):
-                    denied.append(str(item["action"]))
-    return (step_total if has_steps else result_usage), denied
-
-
-def _short_params(params: Any, limit: int = 120) -> str:
-    if not isinstance(params, dict):
-        return ""
-    text = " ".join(f"{k}={v}" for k, v in params.items())
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def format_stream_line(line: str) -> str:
-    """Render one agy stream-json line as human-readable log text ("" to skip it)."""
-    line_s = line.strip()
-    if not line_s.startswith("{"):
-        return line
-    try:
-        obj = json.loads(line_s)
-    except json.JSONDecodeError:
-        return line
-    if not isinstance(obj, dict):
-        return line
-    event = obj.get("event")
-    if event == "init":
-        return f"[init] conversation_id={obj.get('conversation_id')}\n"
-    if event == "step_update":
-        step = obj.get("step_update") or {}
-        if step.get("text_delta"):
-            return str(step["text_delta"])
-        if step.get("step_type") == "tool" and step.get("state") in ("DONE", "ERROR"):
-            info = step.get("tool_info") or {}
-            name = step.get("tool_name") or info.get("name") or "tool"
-            params = _short_params(info.get("parameters"))
-            if step.get("state") == "ERROR":
-                err = info.get("error") or {}
-                msg = str(err.get("message") if isinstance(err, dict) else err).splitlines()[0][:200]
-                return f"✗ {name} {params} -> {msg}\n"
-            return f"→ {name} {params}\n"
-        return ""
-    if event == "result":
-        result = obj.get("result") or {}
-        usage = result.get("usage") or {}
-        parts = [f"[result] status={result.get('status')}", f"turns={result.get('num_turns')}"]
-        if usage:
-            parts.append(f"conversation_tokens={usage.get('total_tokens')}")
-        denied = [d.get("action") for d in result.get("denied_actions") or () if isinstance(d, dict)]
-        if denied:
-            parts.append(f"denied_actions={','.join(map(str, denied))}")
-        if result.get("error"):
-            parts.append(f"error={result['error']}")
-        return " ".join(parts) + "\n"
-    return line
-
-
-def parse_models_output(raw: str | None) -> list[dict[str, str]]:
-    """Parse `agy models` TSV or plain-line output into structured model entries."""
-    if not raw:
-        return []
-    models: list[dict[str, str]] = []
-    for line in raw.splitlines():
-        line_s = line.strip()
-        if not line_s:
-            continue
-        if "\t" in line_s:
-            model_id, label = line_s.split("\t", 1)
-            models.append({"id": model_id.strip(), "label": label.strip()})
-        else:
-            models.append({"id": line_s, "label": line_s})
-    return models
-
-
-def parse_agents_output(raw: str | None) -> list[str]:
-    """Parse `agy agents` output into a clean list of agent names."""
-    if not raw:
-        return []
-    agents: list[str] = []
-    for line in raw.splitlines():
-        line_s = line.strip()
-        if not line_s:
-            continue
-        name = line_s.split("\t", 1)[0].strip()
-        if name:
-            agents.append(name)
-    return agents
-
-
-def parse_usage_output(raw: str | None) -> list[dict[str, str]]:
-    """Parse `agy usage` TSV output into structured quota rows."""
-    if not raw:
-        return []
-    rows: list[dict[str, str]] = []
-    for line in raw.splitlines():
-        line_s = line.strip()
-        if not line_s:
-            continue
-        parts = [p.strip() for p in line_s.split("\t")]
-        if len(parts) >= 3:
-            entry = {
-                "group": parts[0],
-                "metric": parts[1],
-                "remaining": parts[2],
-            }
-            if len(parts) >= 4 and parts[3]:
-                entry["reset_at"] = parts[3]
-            rows.append(entry)
-        else:
-            rows.append({"raw": line_s})
-    return rows
-
-
-def build_agy_command(
-    task: dict[str, Any],
-    agy_bin: str,
-    allow_skip_permissions: bool = False,
-) -> list[str]:
-    """Build the agy CLI command line for non-interactive execution."""
-    if task.get("skip_permissions") and not allow_skip_permissions:
-        raise PermissionError(
-            "Task requested skip_permissions (--dangerously-skip-permissions), "
-            "which is disabled on the Worker (AGY_ALLOW_SKIP_PERMISSIONS=0). "
-            "Unset it or set AGY_ALLOW_SKIP_PERMISSIONS=1 on the Worker to allow it."
-        )
-
-    cmd = [
-        agy_bin,
-        "-p",
-        task["prompt"],
-        "--output-format",
-        "stream-json",
-        "--mode",
-        task["mode"],
-    ]
-    if task.get("use_sandbox", True):
-        cmd.append("--sandbox")
-    conv_id = task.get("conversation_id")
-    if conv_id:
-        cmd.extend(["--conversation", str(conv_id)])
-    elif task.get("continue_latest"):
-        cmd.append("--continue")
-    model = task.get("model")
-    if model:
-        cmd.extend(["--model", str(model)])
-    effort = task.get("effort")
-    if effort:
-        cmd.extend(["--effort", str(effort)])
-    agent = task.get("agent")
-    if agent:
-        cmd.extend(["--agent", str(agent)])
-    for extra_dir in task.get("add_dirs") or ():
-        if extra_dir:
-            cmd.extend(["--add-dir", str(extra_dir)])
-    json_schema = task.get("json_schema")
-    if json_schema:
-        cmd.extend(["--json-schema", str(json_schema)])
-    timeout_seconds = task.get("timeout_seconds")
-    if timeout_seconds and int(timeout_seconds) > 0:
-        cmd.extend(["--print-timeout", f"{int(timeout_seconds)}s"])
-    # agy implements plan mode via slash-command expansion; with this flag agy warns
-    # "--mode plan has no effect" and runs without plan mode.
-    if task.get("disable_slash_commands") and task["mode"] != "plan":
-        cmd.append("--disable-slash-commands")
-    settings = task.get("settings")
-    if settings:
-        cmd.extend(["--settings", str(settings)])
-    project = task.get("project")
-    if project:
-        cmd.extend(["--project", str(project)])
-    if task.get("remote_agent"):
-        cmd.append("--remote-agent")
-    if task.get("skip_permissions") and allow_skip_permissions:
-        cmd.append("--dangerously-skip-permissions")
-    return cmd
-
-
-def build_shell_command(
-    task: dict[str, Any],
-    allow_host_commands: bool = True,
-) -> list[str]:
-    """Build a direct host-side shell command line without invoking the agy LLM."""
-    if not allow_host_commands:
-        raise PermissionError(
-            "Host shell commands are disabled on the Worker (AGY_ALLOW_HOST_COMMANDS=0). "
-            "Unset it or set AGY_ALLOW_HOST_COMMANDS=1 on the Worker to allow run_host_command."
-        )
-    shell_bin = "/bin/bash" if Path("/bin/bash").exists() else (shutil.which("bash") or "/bin/sh")
-    return [shell_bin, "-lc", task["prompt"]]
-
-
-def _probe_agy_subcommand(agy_bin: str, args: list[str], timeout: float = 8.0) -> str | None:
-    """Run a read-only agy subcommand and return trimmed output, or None on failure."""
-    try:
-        proc = subprocess.run(
-            [agy_bin, *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        out = (proc.stdout or "").strip()
-        if proc.returncode == 0 and out:
-            return out
-        return None
-    except Exception:
-        return None
-
-
-def collect_agy_capabilities(config: WorkerConfig, started_at: str) -> dict[str, Any]:
-    """Probe local agy CLI metadata so MCP clients can inspect models/agents without breaking sandbox."""
-    now = db.utc_now_iso()
-    version_out = _probe_agy_subcommand(config.agy_bin, ["--version"])
-    models_out = _probe_agy_subcommand(config.agy_bin, ["models"])
-    agents_out = _probe_agy_subcommand(config.agy_bin, ["agents"])
-    usage_out = _probe_agy_subcommand(config.agy_bin, ["usage"])
-
-    return {
-        "worker_pid": os.getpid(),
-        "worker_started_at": started_at,
-        "heartbeat_at": now,
-        "capabilities_refreshed_at": now,
-        "platform": platform.system(),
-        "agy_bin": config.agy_bin,
-        "agy_version": version_out,
-        "max_workers": config.max_workers,
-        "default_task_timeout": config.task_timeout,
-        "allow_skip_permissions": config.allow_skip_permissions,
-        "allow_host_commands": config.allow_host_commands,
-        "models": parse_models_output(models_out),
-        "agents": parse_agents_output(agents_out),
-        "usage": parse_usage_output(usage_out),
-        "models_raw": truncate_summary(models_out, 2000) if models_out else None,
-        "agents_raw": truncate_summary(agents_out, 2000) if agents_out else None,
-        "usage_raw": truncate_summary(usage_out, 1000) if usage_out else None,
-    }
-
-
-def collect_git_diff_stat(cwd: str) -> str | None:
-    """Collect a compact git status + diff stat snapshot if cwd is a git repository."""
-    git_bin = shutil.which("git")
-    if not git_bin or not Path(cwd).is_dir():
-        return None
-    try:
-        status_proc = subprocess.run(
-            [git_bin, "status", "--short"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        if status_proc.returncode != 0:
-            return None
-        diff_proc = subprocess.run(
-            [git_bin, "diff", "--stat"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-        parts: list[str] = []
-        status_out = (status_proc.stdout or "").strip()
-        diff_out = (diff_proc.stdout or "").strip() if diff_proc.returncode == 0 else ""
-        if status_out:
-            parts.append(status_out)
-        if diff_out:
-            parts.append(diff_out)
-        if not parts:
-            return None
-        return truncate_summary("\n\n".join(parts), MAX_GIT_DIFF_CHARS)
-    except Exception:
-        return None
-
-
-def _terminate_process_tree(proc: subprocess.Popen[str], grace_seconds: float = 3.0) -> None:
-    """Gracefully terminate a subprocess and its process group, escalating to kill if needed."""
-    if proc.poll() is not None:
+def _terminate_process_tree(proc: subprocess.Popen[bytes], grace_seconds: float = 3.0) -> None:
+    """Gracefully terminate a process group, escalating unconditionally to SIGKILL before reaping."""
+    pgid = proc.pid
+    if proc.returncode is not None:
         return
     try:
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(pgid, signal.SIGTERM)
         except ProcessLookupError:
-            return
+            pass
         except OSError:
-            proc.terminate()
+            try:
+                proc.terminate()
+            except OSError:
+                pass
 
         deadline = time.monotonic() + grace_seconds
-        while proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.1)
+        while not _leader_exited_no_reap(proc) and time.monotonic() < deadline:
+            time.sleep(0.05)
 
-        if proc.poll() is None:
+        # Unconditionally SIGKILL the process group while the leader PID is still unreaped
+        # (prevents PID/pgid reuse and kills any TERM-ignoring grandchildren).
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                return
-            except OSError:
                 proc.kill()
+            except OSError:
+                pass
     except Exception as exc:
-        logger.debug("Process termination error for pid=%s: %s", proc.pid, exc)
+        logger.debug("Process termination error for pid=%s: %s", pgid, exc)
 
 
 def send_notification(title: str, message: str) -> None:
@@ -565,6 +214,7 @@ def send_notification(title: str, message: str) -> None:
         script = f'display notification "{safe_msg}" with title "{safe_title}"'
         subprocess.run(
             ["/usr/bin/osascript", "-e", script],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5,
@@ -574,26 +224,29 @@ def send_notification(title: str, message: str) -> None:
         logger.debug("Desktop notification skipped/failed: %s", exc)
 
 
-# Backward-compatible alias
-send_macos_notification = send_notification
-
-
-class AgyBusWorker:
-    """Concurrent background worker with per-cwd mutual exclusion."""
+class HostCommandWorker:
+    """Single-instance host command worker with per-workspace mutual exclusion."""
 
     def __init__(self, config: WorkerConfig | None = None) -> None:
         self.config = config or WorkerConfig.from_env()
         self._lock = threading.Lock()
-        self._busy_cwds: set[str] = set()
+        self._busy_workspaces: set[str] = set()
         self._active_futures: set[Future[None]] = set()
         self._shutdown = threading.Event()
         self._wake = threading.Event()
         self._last_activity = float("-inf")
         self._started_at = db.utc_now_iso()
-        self._cached_capabilities: dict[str, Any] = {}
-        self._last_capabilities_ts = 0.0
         self._last_heartbeat_ts = 0.0
         self._last_prune_ts = 0.0
+        self._exec_env: dict[str, str] = env.build_execution_env()
+        self._env_meta: dict[str, Any] = {
+            "shell": env.get_login_shell(),
+            "env_source": "base",
+            "env_degraded": False,
+            "env_degraded_reason": None,
+            "env_refreshed_at": self._started_at,
+        }
+        self._worker_lock_fh: IO[str] | None = None
 
     def stop(self) -> None:
         """Signal the polling loop to stop claiming new tasks."""
@@ -603,31 +256,77 @@ class AgyBusWorker:
     def _poll_delay(self) -> float:
         with self._lock:
             if len(self._active_futures) >= self.config.max_workers:
-                return self.config.poll_interval
+                return min(0.5, self.config.poll_interval)
             idle = time.monotonic() - self._last_activity
-        for threshold, delay in ((5, 0.1), (30, 0.2), (300, 0.5)):
+        for threshold, delay in ((5.0, 0.05), (30.0, 0.1), (300.0, 0.25)):
             if idle <= threshold:
                 return min(delay, self.config.poll_interval)
-        return self.config.poll_interval
+        return min(0.5, self.config.poll_interval)
 
-    def _refresh_capabilities_if_needed(self, force: bool = False) -> None:
+    def _refresh_env(self) -> None:
+        shell = env.get_login_shell()
+        if self.config.skip_shell_probe:
+            probed: dict[str, str] = {}
+            degraded = False
+            reason: str | None = None
+            env_source = "base"
+        else:
+            probed, degraded, reason = env.probe_login_shell_env(shell=shell)
+            env_source = "base_fallback" if degraded else "login_shell"
+
+        self._exec_env = env.build_execution_env(probed_env=probed)
+        self._env_meta = {
+            "shell": shell,
+            "env_source": env_source,
+            "env_degraded": degraded,
+            "env_degraded_reason": reason,
+            "env_refreshed_at": db.utc_now_iso(),
+        }
+        if degraded:
+            logger.warning("Login shell env probe degraded to base PATH (%s).", reason)
+        self._write_host_state(force=True)
+
+    def _write_host_state(self, force: bool = False) -> None:
         now_mono = time.monotonic()
-        if force or (now_mono - self._last_capabilities_ts >= self.config.capabilities_interval):
-            try:
-                self._cached_capabilities = collect_agy_capabilities(self.config, self._started_at)
-                db.write_capabilities(self._cached_capabilities, bus_dir=self.config.bus_dir)
-                self._last_capabilities_ts = now_mono
-                self._last_heartbeat_ts = now_mono
-            except Exception as exc:
-                logger.debug("Failed to refresh capabilities: %s", exc)
-        elif now_mono - self._last_heartbeat_ts >= self.config.heartbeat_interval:
-            try:
-                if self._cached_capabilities:
-                    self._cached_capabilities["heartbeat_at"] = db.utc_now_iso()
-                    db.write_capabilities(self._cached_capabilities, bus_dir=self.config.bus_dir)
-                    self._last_heartbeat_ts = now_mono
-            except Exception as exc:
-                logger.debug("Failed to update worker heartbeat: %s", exc)
+        if not force and (now_mono - self._last_heartbeat_ts < self.config.heartbeat_interval):
+            return
+        with self._lock:
+            active_tasks = len(self._busy_workspaces)
+            meta = dict(self._env_meta)
+            exec_path = self._exec_env.get("PATH", "")
+
+        payload: dict[str, Any] = {
+            "worker_pid": os.getpid(),
+            "worker_version": __version__,
+            "worker_started_at": self._started_at,
+            "heartbeat_at": db.utc_now_iso(),
+            "platform": platform.system(),
+            "max_workers": self.config.max_workers,
+            "default_task_timeout": self.config.task_timeout,
+            "queue_ttl": self.config.queue_ttl,
+            "max_log_bytes": self.config.max_log_bytes,
+            "allow_host_commands": self.config.allow_host_commands,
+            "allowed_roots": list(self.config.allowed_roots),
+            "active_tasks": active_tasks,
+            "path": exec_path,
+            **meta,
+        }
+        try:
+            db.write_host_state(payload, bus_dir=self.config.bus_dir)
+            self._last_heartbeat_ts = now_mono
+        except Exception as exc:
+            logger.debug("Failed to write host_state.json: %s", exc)
+
+    def _check_env_refresh_marker(self) -> None:
+        marker = db.get_env_refresh_marker_path(self.config.bus_dir)
+        if not marker.is_file():
+            return
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+        logger.info("Refreshing host shell environment (refresh_env.request detected).")
+        self._refresh_env()
 
     def _prune_if_needed(self) -> None:
         now_mono = time.monotonic()
@@ -650,135 +349,159 @@ class AgyBusWorker:
         except Exception as exc:
             logger.debug("Auto-prune skipped/failed: %s", exc)
 
-    def _open_log_file(self, log_path: str, task: dict[str, Any], cmd: list[str]) -> IO[str] | None:
+    def _sync_pending_workspace_keys(self) -> None:
+        pending = db.list_pending_shell_cwds(self.config.bus_dir, only_unresolved=True)
+        if not pending:
+            return
+        resolved_cache: dict[str, str] = {}
+        updates: dict[str, str] = {}
+        env_path = self._exec_env.get("PATH")
+        for task_id, cwd, _existing_key in pending:
+            if cwd not in resolved_cache:
+                resolved_cache[cwd] = env.resolve_workspace_key(cwd, env_path=env_path)
+            updates[task_id] = resolved_cache[cwd]
+        if updates:
+            db.update_task_workspace_keys(updates, bus_dir=self.config.bus_dir)
+
+    def _drain_stream(
+        self,
+        proc: subprocess.Popen[bytes],
+        writer: output.BoundedLogWriter,
+        stop_reading: threading.Event,
+    ) -> None:
+        stdout = proc.stdout
+        if stdout is None:
+            return
         try:
-            path = Path(log_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fh = path.open("w", encoding="utf-8", buffering=1)
-            fh.write(
-                "\n".join(
-                    [
-                        f"=== agy-bus task: {task['id']} ===",
-                        f"started_at: {db.utc_now_iso()}",
-                        f"cwd: {task['cwd']}",
-                        f"mode: {task['mode']} | use_sandbox: {task['use_sandbox']} | conversation_id: {task.get('conversation_id')}",
-                        f"command: {cmd!r}",
-                        "",
-                        "--- STREAM OUTPUT ---",
-                        "",
-                    ]
-                )
-            )
-            fh.flush()
-            return fh
-        except OSError as exc:
-            logger.error("Failed opening log file for %s: %s", task["id"], exc)
-            return None
+            fd = stdout.fileno()
+            drain_deadline: float | None = None
+            while True:
+                finishing = stop_reading.is_set()
+                if finishing:
+                    if drain_deadline is None:
+                        drain_deadline = time.monotonic() + 0.5
+                    remaining = drain_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    wait_timeout = min(0.02, remaining)
+                else:
+                    wait_timeout = 0.05
+                try:
+                    ready, _, _ = select.select([fd], [], [], wait_timeout)
+                except (ValueError, OSError):
+                    break
+                if not ready:
+                    if finishing:
+                        break
+                    continue
+                try:
+                    chunk = os.read(fd, 65536)
+                except InterruptedError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        if finishing:
+                            break
+                        continue
+                    break
+                if not chunk:
+                    break
+                writer.write_bytes(chunk)
+        finally:
+            try:
+                stdout.close()
+            except OSError:
+                pass
 
     def execute_task(self, task: dict[str, Any]) -> None:
-        """Execute a single claimed task with real-time log streaming and cancellation support."""
+        """Execute a single claimed shell task with bounded logging and safe termination."""
         task_id = task["id"]
         cwd = task["cwd"]
-        canonical_cwd = db.canonicalize_cwd(cwd)
-        log_path = task["log_path"]
-        effective_timeout = int(task["timeout_seconds"]) if task.get("timeout_seconds") else self.config.task_timeout
-
-        logger.info("Starting task %s in %s (timeout=%ds)", task_id, cwd, effective_timeout)
+        ws_key = db.canonicalize_cwd(task.get("workspace_key") or cwd)
+        command = task.get("prompt", "")
+        effective_timeout = (
+            int(task["timeout_seconds"]) if task.get("timeout_seconds") else self.config.task_timeout
+        )
 
         status = "failed"
         exit_code: int | None = None
-        summary = ""
-        conv_id: str | None = None
-        git_diff_stat: str | None = None
-        token_usage: dict[str, int] | None = None
-        denied_actions: list[str] = []
-        stdout_chunks: list[str] = []
-        stderr_chunks: list[str] = []
         note: str | None = None
-        cmd: list[str] = []
-        log_fh: IO[str] | None = None
-        log_lock = threading.Lock()
-        log_at_line_start = True
-        log_failed = False
+        summary = ""
+        truncated = False
+        evidence: dict[str, Any] | None = None
+        writer: output.BoundedLogWriter | None = None
+        exec_elapsed = 0.0
+        spawned = False
 
-        def _append_log(line: str) -> None:
-            nonlocal log_at_line_start, log_failed
-            if log_fh is None or not line:
-                return
-            with log_lock:
-                # Streamed text deltas leave lines open; start tool/stderr lines on a fresh line.
-                if not log_at_line_start and line.startswith(("→", "✗", "[")):
-                    line = "\n" + line
-                try:
-                    log_fh.write(line)
-                    log_fh.flush()
-                except OSError:
-                    log_failed = True
-                log_at_line_start = line.endswith("\n")
-
-        is_shell = (task.get("kind") or "agy") == "shell"
         try:
-            if is_shell:
-                cmd = build_shell_command(
-                    task,
-                    allow_host_commands=self.config.allow_host_commands,
-                )
-            else:
-                cmd = build_agy_command(
-                    task,
-                    self.config.agy_bin,
-                    allow_skip_permissions=self.config.allow_skip_permissions,
-                )
-            log_fh = self._open_log_file(log_path, task, cmd)
+            if not db.validate_task_id(task_id):
+                note = f"Refusing task with invalid task_id: {task_id!r}"
+                exit_code = -4
+                summary = note
+                return
 
-            if not Path(cwd).is_dir():
-                note = f"Working directory does not exist: {cwd}"
-                summary = truncate_summary(note)
+            log_path = db.derive_log_path(task_id, self.config.bus_dir)
+            writer = output.BoundedLogWriter(
+                task_id=task_id,
+                log_path=log_path,
+                cwd=cwd,
+                workspace_key=ws_key,
+                command=command,
+                max_log_bytes=self.config.max_log_bytes,
+            )
+
+            kind = task.get("kind") or ""
+            expires_dt = _parse_iso_utc(task.get("queue_expires_at"))
+            if kind != "shell":
+                exit_code = -4
+                note = "Rejected legacy non-shell task: agy-bus v2.0 removed non-shell execution."
+            elif not self.config.allow_host_commands:
+                exit_code = -3
+                note = (
+                    "Host shell commands are disabled on the Worker (AGY_ALLOW_HOST_COMMANDS=0). "
+                    "Unset it or set AGY_ALLOW_HOST_COMMANDS=1 to allow execution."
+                )
+            elif not Path(cwd).is_dir():
                 exit_code = -2
+                note = f"Working directory does not exist: {cwd}"
+            elif not env.is_cwd_allowed(cwd, self.config.allowed_roots):
+                exit_code = -3
+                note = f"Working directory is outside AGY_ALLOWED_ROOTS: {cwd}"
             elif db.is_cancel_requested(task_id, bus_dir=self.config.bus_dir):
                 status = "cancelled"
                 exit_code = -15
-                note = "Task cancelled by user before process launch."
-                summary = truncate_summary(note)
+                note = "Command cancelled by user before process launch."
+            elif expires_dt is not None and datetime.now(timezone.utc) > expires_dt:
+                status = "cancelled"
+                exit_code = -15
+                note = "Queued command expired before execution."
             else:
+                shell_cmd = env.build_shell_command(command)
+                logger.info("Starting task %s in %s (timeout=%ds)", task_id, cwd, effective_timeout)
                 proc = subprocess.Popen(
-                    cmd,
+                    shell_cmd,
                     cwd=cwd,
+                    env=self._exec_env,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
+                    stderr=subprocess.STDOUT,
+                    bufsize=0,
                     start_new_session=True,
                 )
+                spawned = True
+                start_mono = time.monotonic()
                 db.set_task_pid(task_id, proc.pid, bus_dir=self.config.bus_dir)
 
-                def _pump(pipe: IO[str] | None, target: list[str], prefix: str) -> None:
-                    if pipe is None:
-                        return
-                    try:
-                        for line in pipe:
-                            target.append(line)
-                            if prefix:
-                                _append_log(f"{prefix}{line}")
-                            else:
-                                _append_log(line if is_shell else format_stream_line(line))
-                    finally:
-                        try:
-                            pipe.close()
-                        except OSError:
-                            pass
+                stop_reading = threading.Event()
+                reader = threading.Thread(
+                    target=self._drain_stream,
+                    args=(proc, writer, stop_reading),
+                    daemon=True,
+                )
+                reader.start()
 
-                t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks, ""), daemon=True)
-                t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks, "[stderr] "), daemon=True)
-                t_out.start()
-                t_err.start()
-
-                start_mono = time.monotonic()
                 cancelled_by_user = False
                 timed_out = False
-
                 while proc.poll() is None:
                     if db.is_cancel_requested(task_id, bus_dir=self.config.bus_dir):
                         cancelled_by_user = True
@@ -788,155 +511,104 @@ class AgyBusWorker:
                         timed_out = True
                         _terminate_process_tree(proc)
                         break
-                    time.sleep(0.2)
+                    time.sleep(0.1)
 
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     _terminate_process_tree(proc, grace_seconds=0.5)
-                    proc.wait(timeout=2)
-
-                t_out.join(timeout=5)
-                t_err.join(timeout=5)
-
-                stdout = "".join(stdout_chunks)
-                stderr = "".join(stderr_chunks)
-                if is_shell:
-                    combined = stdout.strip()
-                    if stderr.strip():
-                        combined = f"{combined}\n[stderr]\n{stderr.strip()}" if combined else stderr.strip()
-                    shell_output = combined or "(no output)"
-                    if cancelled_by_user:
-                        status = "cancelled"
-                        exit_code = proc.returncode if proc.returncode is not None else -15
-                        note = "Command cancelled by user while running."
-                    elif timed_out:
-                        status = "failed"
-                        exit_code = 124
-                        note = f"Command timed out after {effective_timeout}s."
-                    else:
-                        exit_code = proc.returncode
-                        status = "done" if exit_code == 0 else "failed"
-                    reason = note or (f"Command exited with code {exit_code}." if exit_code else "")
                     try:
-                        summary = output.shell_summary(shell_output, reason, MAX_SUMMARY_CHARS)
-                    except Exception:
-                        logger.exception("Cannot summarize output for %s", task_id)
-                        fallback_text = f"{reason}\n{shell_output}" if reason else shell_output
-                        summary = truncate_summary(fallback_text)
-                else:
-                    token_usage, denied_actions = parse_run_stats(stdout)
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
 
-                    if cancelled_by_user:
-                        status = "cancelled"
-                        exit_code = proc.returncode if proc.returncode is not None else -15
-                        note = "Task cancelled by user while running."
-                        conv_id, partial = parse_agy_output(stdout, stderr)
-                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
-                    elif timed_out:
-                        status = "failed"
-                        exit_code = 124
-                        note = f"Task timed out after {effective_timeout}s."
-                        conv_id, partial = parse_agy_output(stdout, stderr)
-                        summary = truncate_summary(f"{note}\n{partial}" if partial and partial != "(no output)" else note)
-                    else:
-                        exit_code = proc.returncode
-                        conv_id, parsed_summary = parse_agy_output(stdout, stderr)
-                        if exit_code == 0:
-                            status = "done"
-                            summary = parsed_summary
-                            if denied_actions:
-                                # Headless agy cannot prompt for permission, so these tools were skipped.
-                                note = (
-                                    f"agy auto-denied tool permission for: {', '.join(sorted(set(denied_actions)))}. "
-                                    "Those actions did NOT run; allow them via settings permissions.allow "
-                                    "or a different mode."
-                                )
-                                summary = truncate_summary(f"WARNING: {note}\n{parsed_summary}")
-                            if task.get("mode") != "plan":
-                                git_diff_stat = collect_git_diff_stat(cwd)
-                        else:
-                            status = "failed"
-                            prefix = f"agy exited with code {exit_code}."
-                            summary = truncate_summary(f"{prefix}\n{parsed_summary}" if parsed_summary else prefix)
-        except PermissionError as exc:
-            exit_code = -3
-            note = str(exc)
-            summary = truncate_summary(note)
+                stop_reading.set()
+                reader.join(timeout=0.5)
+                exec_elapsed = time.monotonic() - start_mono
+
+                if cancelled_by_user:
+                    status = "cancelled"
+                    exit_code = proc.returncode if proc.returncode is not None else -15
+                    note = "Command cancelled by user while running."
+                elif timed_out:
+                    status = "timed_out"
+                    exit_code = 124
+                    note = f"Command timed out after {effective_timeout}s."
+                else:
+                    exit_code = proc.returncode
+                    status = "done" if exit_code == 0 else "failed"
         except Exception as exc:
             exit_code = -1
-            note = f"Failed to launch agy: {exc}"
-            summary = truncate_summary(note)
+            note = f"Failed to execute command: {exc}"
         finally:
-            if log_fh is None:
-                log_fh = self._open_log_file(log_path, task, cmd)
-            if log_fh is not None:
-                footer_lines = [
-                    "",
-                    "--- RESULT ---",
-                    f"finished_at: {db.utc_now_iso()}",
-                    f"status: {status}",
-                    f"exit_code: {exit_code}",
-                ]
-                if note:
-                    footer_lines.append(f"note: {note}")
-                if token_usage:
-                    footer_lines.append(f"token_usage: {json.dumps(token_usage, ensure_ascii=False)}")
-                if denied_actions:
-                    footer_lines.append(f"denied_actions: {', '.join(denied_actions)}")
-                if git_diff_stat:
-                    footer_lines.extend(["", "--- GIT DIFF STAT ---", git_diff_stat])
-                footer_lines.append("")
-                _append_log("\n".join(footer_lines))
-                try:
-                    log_fh.close()
-                except OSError:
-                    log_failed = True
+            if writer is not None:
+                writer.finalize(status=status, exit_code=exit_code, note=note)
+                reason = note or (f"Command exited with code {exit_code}." if exit_code else "")
+                summary, truncated, evidence = writer.build_summary(
+                    status=status,
+                    exit_code=exit_code,
+                    reason=reason,
+                )
+                output_lines = writer.output_lines
+                log_bytes = writer.log_bytes
+                log_capped = writer.log_capped
+                readable_lines = writer.persisted_lines()
+            else:
+                output_lines = None
+                log_bytes = None
+                log_capped = False
+                readable_lines = None
+                summary = summary or note or "Task failed before log initialization."
 
-            if is_shell and (log_failed or log_fh is None):
-                summary = ("Log unavailable or incomplete.\n" + summary.replace(
-                    "; use read_task_output", ""
-                ))[:MAX_SUMMARY_CHARS]
-
-            db.complete_task(
-                task_id=task_id,
-                status=status,
-                exit_code=exit_code,
-                summary=summary,
-                conversation_id=conv_id,
-                git_diff_stat=git_diff_stat,
-                token_usage=token_usage,
-                denied_actions=denied_actions or None,
-                bus_dir=self.config.bus_dir,
-            )
-
-            with self._lock:
-                self._busy_cwds.discard(canonical_cwd)
+            try:
+                db.complete_task(
+                    task_id=task_id,
+                    status=status,
+                    exit_code=exit_code,
+                    summary=summary,
+                    output_lines=output_lines,
+                    log_bytes=log_bytes,
+                    log_capped=log_capped,
+                    readable_lines=readable_lines,
+                    truncated=truncated,
+                    evidence=evidence,
+                    bus_dir=self.config.bus_dir,
+                )
+            except Exception as exc:
+                logger.exception("Failed persisting completion for %s: %s", task_id, exc)
+            finally:
+                with self._lock:
+                    self._busy_workspaces.discard(ws_key)
+                self._write_host_state(force=True)
 
             logger.info("Finished task %s -> status=%s exit_code=%s", task_id, status, exit_code)
 
-            if self.config.notify:
+            if (
+                spawned
+                and self.config.notify
+                and self.config.notify_min_seconds > 0
+                and exec_elapsed >= self.config.notify_min_seconds
+            ):
                 send_notification(
                     title=f"agy-bus: {status}",
                     message=f"{task_id} ({Path(cwd).name}) exit={exit_code}",
                 )
 
     def _poll_and_dispatch(self, executor: ThreadPoolExecutor) -> int:
-        """Claim and dispatch up to available worker capacity. Returns count dispatched."""
         dispatched = 0
         while not self._shutdown.is_set():
             with self._lock:
                 if len(self._active_futures) >= self.config.max_workers:
                     break
-                busy_snapshot = set(self._busy_cwds)
+                busy_snapshot = set(self._busy_workspaces)
 
-            task = db.claim_next_task(busy_cwds=busy_snapshot, bus_dir=self.config.bus_dir)
+            task = db.claim_next_task(busy_workspaces=busy_snapshot, bus_dir=self.config.bus_dir)
             if task is None:
                 break
 
-            canonical_cwd = db.canonicalize_cwd(task["cwd"])
+            ws_key = db.canonicalize_cwd(task.get("workspace_key") or task["cwd"])
             with self._lock:
-                self._busy_cwds.add(canonical_cwd)
+                self._busy_workspaces.add(ws_key)
 
             fut = executor.submit(self.execute_task, task)
             with self._lock:
@@ -955,50 +627,84 @@ class AgyBusWorker:
             fut.add_done_callback(_on_done)
             dispatched += 1
 
+        if dispatched:
+            self._write_host_state(force=True)
         return dispatched
 
     def run_forever(self) -> None:
-        """Recover stale tasks, publish capabilities, and poll until stop() or SIGINT/SIGTERM."""
-        db.init_db(self.config.bus_dir)
-        recovered = db.recover_stale_tasks(bus_dir=self.config.bus_dir)
-        if recovered:
-            logger.warning("Recovered %d stale 'running' task(s) as 'failed'.", recovered)
+        """Acquire worker.lock, recover stale tasks, probe env, and poll until shutdown."""
+        self._worker_lock_fh = acquire_worker_lock(self.config.bus_dir)
+        try:
+            db.init_db(self.config.bus_dir)
+            try:
+                recovered = db.recover_stale_tasks(bus_dir=self.config.bus_dir)
+                for item in recovered:
+                    logger.warning(
+                        "Recovered stale running task %s as 'interrupted' (pgid_alive=%s, pid=%s).",
+                        item["task_id"],
+                        item["pgid_alive"],
+                        item["pid"],
+                    )
+            except Exception as exc:
+                logger.exception("Failed recovering stale tasks during startup: %s", exc)
 
-        self._refresh_capabilities_if_needed(force=True)
-        self._prune_if_needed()
+            rejected = db.reject_legacy_tasks(bus_dir=self.config.bus_dir)
+            if rejected:
+                logger.warning("Rejected %d legacy pending non-shell task(s).", rejected)
 
-        logger.info(
-            "Worker started (bus_dir=%s, agy_bin=%s, max_workers=%d, poll=%.2fs, timeout=%ds, notify=%s, allow_skip_permissions=%s)",
-            self.config.bus_dir,
-            self.config.agy_bin,
-            self.config.max_workers,
-            self.config.poll_interval,
-            self.config.task_timeout,
-            self.config.notify,
-            self.config.allow_skip_permissions,
-        )
+            expired = db.expire_queued_tasks(bus_dir=self.config.bus_dir)
+            if expired:
+                logger.info("Expired %d stale queued command(s).", expired)
 
-        with ThreadPoolExecutor(max_workers=self.config.max_workers, thread_name_prefix="agy-worker") as executor:
-            while not self._shutdown.is_set():
-                self._refresh_capabilities_if_needed(force=False)
-                self._prune_if_needed()
-                self._wake.clear()
-                try:
-                    dispatched = self._poll_and_dispatch(executor)
-                    delay = min(0.05, self.config.poll_interval) if dispatched else self._poll_delay()
-                except Exception as exc:
-                    logger.exception("Error in worker poll loop: %s", exc)
-                    delay = self.config.poll_interval
-                if not self._shutdown.is_set():
-                    self._wake.wait(timeout=delay)
+            self._refresh_env()
+            self._prune_if_needed()
 
-            logger.info("Shutdown requested; waiting for in-flight tasks to finish...")
-        logger.info("Worker stopped cleanly.")
+            logger.info(
+                "Worker started (version=%s, bus_dir=%s, max_workers=%d, poll=%.2fs, timeout=%ds, queue_ttl=%ds, env_source=%s, env_degraded=%s, notify=%s, notify_min=%.1fs)",
+                __version__,
+                self.config.bus_dir,
+                self.config.max_workers,
+                self.config.poll_interval,
+                self.config.task_timeout,
+                self.config.queue_ttl,
+                self._env_meta["env_source"],
+                self._env_meta["env_degraded"],
+                self.config.notify,
+                self.config.notify_min_seconds,
+            )
+
+            with ThreadPoolExecutor(
+                max_workers=self.config.max_workers,
+                thread_name_prefix="agy-bus-worker",
+            ) as executor:
+                while not self._shutdown.is_set():
+                    self._check_env_refresh_marker()
+                    self._write_host_state(force=False)
+                    self._prune_if_needed()
+                    self._wake.clear()
+                    try:
+                        db.expire_queued_tasks(bus_dir=self.config.bus_dir)
+                        db.reject_legacy_tasks(bus_dir=self.config.bus_dir)
+                        self._sync_pending_workspace_keys()
+                        dispatched = self._poll_and_dispatch(executor)
+                        delay = min(0.05, self.config.poll_interval) if dispatched else self._poll_delay()
+                    except Exception as exc:
+                        logger.exception("Error in worker poll loop: %s", exc)
+                        delay = min(0.5, self.config.poll_interval)
+                    if not self._shutdown.is_set():
+                        self._wake.wait(timeout=delay)
+
+                logger.info("Shutdown requested; waiting for in-flight tasks to finish...")
+            logger.info("Worker stopped cleanly.")
+        finally:
+            release_worker_lock(self._worker_lock_fh)
+            self._worker_lock_fh = None
 
 
 def main() -> None:
-    """CLI entry point for the background worker."""
-    worker = AgyBusWorker()
+    """CLI entry point for the single-instance background worker."""
+    _configure_logging()
+    worker = HostCommandWorker()
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         try:
@@ -1011,7 +717,11 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_signal)
-    worker.run_forever()
+    try:
+        worker.run_forever()
+    except RuntimeError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
