@@ -466,3 +466,156 @@ def test_install_sh_no_service_never_writes_or_modifies_plist(tmp_path: Path) ->
     )
     assert res2.returncode == 0, res2.stderr + res2.stdout
     assert plist_path.read_bytes() == custom_bytes
+
+
+def test_t09_mcp_deadline_deducts_db_lock_wait_and_keeps_event_loop_responsive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T09: Enqueue SQLite contention counts toward total wait budget and never blocks asyncio loop."""
+    import sqlite3
+
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    monkeypatch.setenv("AGY_MCP_DB_BUSY_TIMEOUT_MS", "2000")
+    db.init_db(bus_dir)
+
+    # Case 1: Hold exclusive SQLite lock for 0.8s during wait_seconds=2 call.
+    # Total call must stay <= ~2.35s (NOT 0.8 + 2.0 = 2.8s) and an independent asyncio ticker must advance.
+    lock_conn = sqlite3.connect(str(db.get_db_path(bus_dir)), isolation_level=None, check_same_thread=False)
+    lock_conn.execute("BEGIN EXCLUSIVE;")
+    released = threading.Event()
+
+    def _release_soon() -> None:
+        time.sleep(0.8)
+        lock_conn.execute("ROLLBACK;")
+        lock_conn.close()
+        released.set()
+
+    rel_thread = threading.Thread(target=_release_soon, daemon=True)
+    rel_thread.start()
+
+    async def _run_with_ticker() -> tuple[dict, float, int]:
+        ticks = 0
+        stop_ticker = False
+
+        async def _ticker() -> None:
+            nonlocal ticks
+            while not stop_ticker:
+                ticks += 1
+                await asyncio.sleep(0.05)
+
+        ticker_task = asyncio.create_task(_ticker())
+        t0 = time.monotonic()
+        try:
+            res = await mcp_server.run_host_command("echo contested", str(work), wait_seconds=2)
+        finally:
+            elapsed = time.monotonic() - t0
+            stop_ticker = True
+            await ticker_task
+        return res, elapsed, ticks
+
+    res, elapsed, ticks = asyncio.run(_run_with_ticker())
+    rel_thread.join(timeout=3)
+    assert released.is_set()
+    assert res.get("found") is True and res.get("status") == "pending"
+    assert elapsed < 2.45, f"Deadline budget exceeded: elapsed={elapsed:.2f}s"
+    assert ticks >= 8, f"Event loop appears blocked during DB wait (ticks={ticks})"
+
+    # Case 2: Sustained DB lock exceeding bridge busy_timeout returns structured retryable db_busy.
+    monkeypatch.setenv("AGY_MCP_DB_BUSY_TIMEOUT_MS", "300")
+    lock2 = sqlite3.connect(str(db.get_db_path(bus_dir)), isolation_level=None, check_same_thread=False)
+    lock2.execute("BEGIN EXCLUSIVE;")
+    try:
+        t0 = time.monotonic()
+        busy_res = asyncio.run(mcp_server.run_host_command("echo blocked", str(work), wait_seconds=1))
+        busy_elapsed = time.monotonic() - t0
+        assert busy_res.get("error") == "db_busy"
+        assert busy_res.get("retryable") is True
+        assert busy_elapsed < 1.2
+    finally:
+        lock2.execute("ROLLBACK;")
+        lock2.close()
+
+
+def test_t11_cli_logs_and_prune_reject_invalid_task_id_log_path_spoofing_and_fifo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """T11: Invalid task_id pointing to another task's log must neither read nor delete victim log; FIFO refused."""
+    import sqlite3
+
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    db.init_db(bus_dir)
+
+    victim, _ = db.enqueue_command("echo secret-victim", str(work), bus_dir=bus_dir)
+    victim_log = db.derive_log_path(victim["task_id"], bus_dir)
+    victim_log.write_text("VICTIM_SECRET_CONTENT\n", encoding="utf-8")
+
+    # Insert an expired terminal row with an invalid task_id whose raw log_path points to victim_log.
+    conn = sqlite3.connect(str(db.get_db_path(bus_dir)))
+    conn.execute(
+        """
+        INSERT INTO tasks (id, kind, prompt, cwd, mode, use_sandbox, status, exit_code, summary, log_path, created_at, updated_at)
+        VALUES ('spoofed_legacy_id', 'shell', 'echo x', ?, 'shell', 0, 'done', 0, 'ok', ?, '2020-01-01T00:00:00.000+00:00', '2020-01-01T00:00:01.000+00:00');
+        """,
+        (str(work), str(victim_log)),
+    )
+    conn.commit()
+    conn.close()
+
+    # CLI must refuse invalid task_id and never reveal victim_log.
+    rc = cli._cmd_logs("spoofed_legacy_id", 20)
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "VICTIM_SECRET_CONTENT" not in captured.out
+    assert "Invalid task_id" in captured.err
+
+    # CLI must also refuse a FIFO pre-planted at a valid task_id log path without blocking.
+    fifo_task, _ = db.enqueue_command("echo fifo", str(work), bus_dir=bus_dir)
+    fifo_log = db.derive_log_path(fifo_task["task_id"], bus_dir)
+    os.mkfifo(fifo_log)
+    t0 = time.monotonic()
+    rc_fifo = cli._cmd_logs(fifo_task["task_id"], 20)
+    assert time.monotonic() - t0 < 1.0
+    assert rc_fifo == 1
+    capsys.readouterr()
+
+    # prune_tasks must NOT delete victim_log when pruning spoofed_legacy_id.
+    res = db.prune_tasks(keep_days=0, keep_min=0, dry_run=False, bus_dir=bus_dir)
+    assert res["deleted_tasks"] == 1
+    assert res["deleted_logs"] == 0
+    assert victim_log.is_file()
+    assert victim_log.read_text(encoding="utf-8") == "VICTIM_SECRET_CONTENT\n"
+
+
+def test_t12_request_id_idempotency_resets_after_history_prune(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T12: request_id deduplicates while task exists in history and may be reused after pruning."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    db.init_db(bus_dir)
+
+    t1, d1 = db.enqueue_command("echo step1", str(work), request_id="job-key-1", bus_dir=bus_dir)
+    assert d1 is False
+    db.complete_task(t1["task_id"], status="done", exit_code=0, summary="step1\n", bus_dir=bus_dir)
+
+    # While retained, replay deduplicates to t1.
+    t1_dup, d1_dup = db.enqueue_command("echo step1", str(work), request_id="job-key-1", bus_dir=bus_dir)
+    assert d1_dup is True and t1_dup["task_id"] == t1["task_id"]
+
+    # After pruning completed history, the same request_id creates a fresh task as documented.
+    pruned = db.prune_tasks(keep_days=0, keep_min=0, dry_run=False, bus_dir=bus_dir)
+    assert pruned["deleted_tasks"] == 1
+    t2, d2 = db.enqueue_command("echo step1", str(work), request_id="job-key-1", bus_dir=bus_dir)
+    assert d2 is False and t2["task_id"] != t1["task_id"]

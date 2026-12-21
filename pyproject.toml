@@ -1,6 +1,6 @@
 [project]
 name = "agy-bus"
-version = "2.0.0"
+version = "2.0.1"
 description = "Host Command MCP — reliable async host command runner for macOS Gemini Desktop"
 readme = "README.md"
 license = { text = "MIT" }

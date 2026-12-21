@@ -8,10 +8,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Callable, Literal, TypeVar
 
 from pydantic import Field
 
@@ -35,6 +36,54 @@ Host macOS shell command runner (agy-bus v2.0).
 
 WORKER_HEARTBEAT_STALE_SECONDS = 90.0
 PROMPT_PREVIEW_CHARS = 120
+DEFAULT_MCP_DB_BUSY_TIMEOUT_MS = 2000
+
+_T = TypeVar("_T")
+
+
+def _mcp_db_busy_timeout_ms(remaining_seconds: float | None = None) -> int:
+    raw = os.environ.get("AGY_MCP_DB_BUSY_TIMEOUT_MS", str(DEFAULT_MCP_DB_BUSY_TIMEOUT_MS))
+    try:
+        base_ms = int(raw)
+    except ValueError:
+        base_ms = DEFAULT_MCP_DB_BUSY_TIMEOUT_MS
+    base_ms = max(100, min(base_ms, 5000))
+    if remaining_seconds is not None:
+        return max(100, min(base_ms, int(max(0.1, remaining_seconds) * 1000)))
+    return base_ms
+
+
+def _is_db_busy_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _db_busy_response(action: str) -> dict[str, Any]:
+    return {
+        "error": "db_busy",
+        "retryable": True,
+        "message": (
+            f"SQLite queue is temporarily busy during {action}. "
+            "Call list_tasks(cwd=...) before retrying commands with side effects "
+            "(or retry with the same request_id)."
+        ),
+    }
+
+
+async def _run_db(
+    fn: Callable[..., _T],
+    *args: Any,
+    busy_timeout_ms: int | None = None,
+    **kwargs: Any,
+) -> _T:
+    """Run a blocking SQLite operation off the asyncio event loop with bounded busy_timeout."""
+    ms = busy_timeout_ms if busy_timeout_ms is not None else _mcp_db_busy_timeout_ms()
+
+    def _call() -> _T:
+        with db.db_busy_timeout(ms):
+            return fn(*args, **kwargs)
+
+    return await asyncio.to_thread(_call)
 
 
 def _max_wait_seconds() -> int:
@@ -185,7 +234,8 @@ def _find_matching_quarantine(
 def _read_quarantined_workspaces() -> list[dict[str, Any]]:
     try:
         if db.get_db_path().is_file():
-            return db.list_quarantined_workspaces()
+            with db.db_busy_timeout(_mcp_db_busy_timeout_ms(0.5)):
+                return db.list_quarantined_workspaces()
     except Exception:
         pass
     state = db.read_host_state()
@@ -246,13 +296,21 @@ async def run_host_command(
     request_id: Annotated[str, Field(description="Optional idempotency key.")] = "",
 ) -> dict[str, Any]:
     """Run a shell command on the host Worker and wait briefly for its result."""
+    call_started = time.monotonic()
+    max_wait = _max_wait_seconds()
+    raw_wait = _default_wait_seconds() if wait_seconds < 0 else wait_seconds
+    safe_wait = max(0, min(int(raw_wait), max_wait))
+    deadline = call_started + safe_wait
+
     try:
-        task, deduplicated = db.enqueue_command(
+        task, deduplicated = await _run_db(
+            db.enqueue_command,
             command=command,
             cwd=cwd,
             timeout_seconds=timeout_seconds,
             queue_ttl_seconds=_explicit_queue_ttl(),
             request_id=request_id or None,
+            busy_timeout_ms=_mcp_db_busy_timeout_ms(safe_wait if safe_wait > 0 else None),
         )
     except db.RequestIdConflictError as exc:
         return {
@@ -260,9 +318,11 @@ async def run_host_command(
             "existing_task_id": exc.existing_task_id,
             "message": str(exc),
         }
-    max_wait = _max_wait_seconds()
-    raw_wait = _default_wait_seconds() if wait_seconds < 0 else wait_seconds
-    safe_wait = max(0, min(int(raw_wait), max_wait))
+    except sqlite3.OperationalError as exc:
+        if _is_db_busy_error(exc):
+            return _db_busy_response("run_host_command")
+        raise
+
     logger.info(
         "Command %s (cwd=%s, deduplicated=%s, wait=%ds)",
         task["task_id"],
@@ -271,10 +331,8 @@ async def run_host_command(
         safe_wait,
     )
     if deduplicated or safe_wait > 0:
-        res = await get_task_status(
-            task["task_id"],
-            wait_seconds=safe_wait if task["status"] in ("pending", "running") else 0,
-        )
+        status_deadline = deadline if task["status"] in ("pending", "running") else time.monotonic()
+        res = await _get_task_status_until(task["task_id"], deadline=status_deadline)
         if deduplicated:
             res["deduplicated"] = True
         return res
@@ -289,25 +347,32 @@ async def run_host_command(
     return response
 
 
-@mcp.tool(
-    structured_output=False,
-    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
-)
-async def get_task_status(
-    task_id: Annotated[str, Field(description="Task ID.")],
-    wait_seconds: Annotated[int, Field(description="Wait seconds (0..max_wait).")] = 0,
-) -> dict[str, Any]:
-    """Check task status, exit code, bounded summary, and next_read range."""
-    safe_wait = max(0, min(int(wait_seconds), _max_wait_seconds()))
-    started = time.monotonic()
-    task = db.get_task(task_id)
-    while task is not None and task["status"] in ("pending", "running"):
-        elapsed = time.monotonic() - started
-        if elapsed >= safe_wait:
-            break
-        interval = 0.05 if elapsed < 1.0 else 0.1 if elapsed < 3.0 else 0.25
-        await asyncio.sleep(min(interval, safe_wait - elapsed))
-        task = db.get_task(task_id)
+async def _get_task_status_until(task_id: str, *, deadline: float) -> dict[str, Any]:
+    loop_started = time.monotonic()
+    try:
+        remaining = max(0.0, deadline - time.monotonic())
+        task = await _run_db(
+            db.get_task,
+            task_id,
+            busy_timeout_ms=_mcp_db_busy_timeout_ms(remaining if remaining > 0 else 0.5),
+        )
+        while task is not None and task["status"] in ("pending", "running"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            elapsed = time.monotonic() - loop_started
+            interval = 0.05 if elapsed < 1.0 else 0.1 if elapsed < 3.0 else 0.25
+            await asyncio.sleep(min(interval, remaining))
+            rem_after_sleep = max(0.0, deadline - time.monotonic())
+            task = await _run_db(
+                db.get_task,
+                task_id,
+                busy_timeout_ms=_mcp_db_busy_timeout_ms(rem_after_sleep if rem_after_sleep > 0 else 0.25),
+            )
+    except sqlite3.OperationalError as exc:
+        if _is_db_busy_error(exc):
+            return _db_busy_response("get_task_status")
+        raise
 
     if task is None:
         return {
@@ -318,6 +383,11 @@ async def get_task_status(
 
     evidence = task.get("evidence") if isinstance(task.get("evidence"), dict) else None
     next_read = evidence.get("next_read") if evidence and isinstance(evidence.get("next_read"), dict) else None
+    try:
+        hint = await _run_db(_build_hint, task, next_read, busy_timeout_ms=_mcp_db_busy_timeout_ms(0.5))
+    except sqlite3.OperationalError:
+        hint = None
+
     response: dict[str, Any] = {
         "found": True,
         "task_id": task["id"],
@@ -342,10 +412,24 @@ async def get_task_status(
             "next_read": next_read,
             "log_path": task.get("log_path"),
             "started_at": task.get("started_at"),
-            "hint": _build_hint(task, next_read),
+            "hint": hint,
         },
     )
     return response
+
+
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+)
+async def get_task_status(
+    task_id: Annotated[str, Field(description="Task ID.")],
+    wait_seconds: Annotated[int, Field(description="Wait seconds (0..max_wait).")] = 0,
+) -> dict[str, Any]:
+    """Check task status, exit code, bounded summary, and next_read range."""
+    call_started = time.monotonic()
+    safe_wait = max(0, min(int(wait_seconds), _max_wait_seconds()))
+    return await _get_task_status_until(task_id, deadline=call_started + safe_wait)
 
 
 @mcp.tool(
@@ -362,16 +446,21 @@ async def read_task_output(
     cursor: Annotated[str, Field(description="Next-page cursor.")] = "",
 ) -> dict[str, Any]:
     """Read bounded slices or literal search matches from a task log."""
-    return await asyncio.to_thread(
-        output.read_output,
-        task_id,
-        start_line,
-        end_line,
-        search,
-        context_lines,
-        max_chars,
-        cursor,
-    )
+    try:
+        return await _run_db(
+            output.read_output,
+            task_id,
+            start_line,
+            end_line,
+            search,
+            context_lines,
+            max_chars,
+            cursor,
+        )
+    except sqlite3.OperationalError as exc:
+        if _is_db_busy_error(exc):
+            return _db_busy_response("read_task_output")
+        raise
 
 
 @mcp.tool(
@@ -382,7 +471,13 @@ def cancel_task(
     task_id: Annotated[str, Field(description="Task ID to cancel.")],
 ) -> dict[str, Any]:
     """Cancel a pending task or terminate a running task's process group."""
-    result = db.cancel_task(task_id)
+    try:
+        with db.db_busy_timeout(_mcp_db_busy_timeout_ms()):
+            result = db.cancel_task(task_id)
+    except sqlite3.OperationalError as exc:
+        if _is_db_busy_error(exc):
+            return _db_busy_response("cancel_task")
+        raise
     logger.info("Cancel request for %s -> %s", task_id, result["status"])
     return result
 
@@ -400,7 +495,8 @@ def list_tasks(
     cwd: Annotated[str, Field(description="Directory filter.")] = "",
 ) -> list[dict[str, Any]]:
     """List recent tasks with optional status and cwd filters."""
-    tasks = db.list_tasks(limit=limit, status=status or None, cwd=cwd or None)
+    with db.db_busy_timeout(_mcp_db_busy_timeout_ms()):
+        tasks = db.list_tasks(limit=limit, status=status or None, cwd=cwd or None)
     overview: list[dict[str, Any]] = []
     for t in tasks:
         raw_prompt = " ".join((t.get("prompt") or "").split())

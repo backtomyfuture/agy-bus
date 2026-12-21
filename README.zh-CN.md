@@ -10,7 +10,7 @@
 
 **无需安装 `agy` CLI。**
 
-[![Version](https://img.shields.io/badge/Version-v2.0.0-0EA5E9?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.0.1-0EA5E9?style=flat-square)](./CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Stdio](https://img.shields.io/badge/MCP-Stdio%20%C2%B7%206%20Tools-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
@@ -135,7 +135,7 @@ agy-bus doctor
 
 | 工具名 | 参数签名 | 注解 | 用途 |
 | :--- | :--- | :--- | :--- |
-| `run_host_command` | `command`, `cwd`, `timeout_seconds=120`, `wait_seconds=-1`, `request_id=""` | `readOnly=false` | 入队并短暂等待（`-1` → `15s`，上限钳制在 `AGY_MAX_WAIT_SECONDS=17`）；支持 `request_id` 幂等与载荷冲突拦截。 |
+| `run_host_command` | `command`, `cwd`, `timeout_seconds=120`, `wait_seconds=-1`, `request_id=""` | `readOnly=false` | 入队并短暂等待（`-1` → `15s`，含入队在内的端到端预算钳制在 `AGY_MAX_WAIT_SECONDS=17`）；支持 `request_id` 幂等（任务保留期内有效，默认 14 天且至少 50 条）与载荷冲突拦截。 |
 | `get_task_status` | `task_id`, `wait_seconds=0` | `readOnly=true`, `idempotent=true` | 非阻塞异步等待（`50ms → 100ms → 250ms`），返回状态、`exit_code`、去 ANSI 有界 `summary`、`next_read` 与 `hint`。 |
 | `read_task_output` | `task_id`, `start_line=0`, `end_line=0`, `search=""`, `context_lines=3`, `max_chars=4000`, `cursor=""` | `readOnly=true`, `idempotent=true` | 读取 1-based 行切片或字面搜索匹配，支持游标确定性分页；截断失败任务传 `start_line=0` 自动定位错误证据窗口。 |
 | `cancel_task` | `task_id` | `idempotent=true` | 立即取消 `pending` 任务，或终止 `running` 任务整个进程组（`SIGTERM → SIGKILL`）。 |
@@ -229,6 +229,7 @@ agy-bus status [--cwd DIR]  # 查看 Worker 状态与最近任务
 agy-bus logs [task_id]      # 跟踪 Worker/MCP 日志或查看指定任务日志
 agy-bus install-service     # 渲染（自动保留用户自定义环境变量）并加载 v2.0 LaunchAgent plist
 agy-bus refresh-env         # 通知运行中的 Worker 重新探测白名单登录 Shell 环境
+agy-bus unlock [DIR|--all]  # 确认孤儿进程退出/无害后手动解除工作区隔离
 agy-bus restart             # 重载 LaunchAgent Worker
 agy-bus update              # 拉取代码、同步依赖、检查遗留状态并刷新 LaunchAgent
 agy-bus clean [--dry-run]   # 清理历史终态任务与日志（默认保留 14 天且至少 50 条）
@@ -246,7 +247,8 @@ agy-bus worker | mcp        # 前台运行 Worker 或 stdio MCP 服务
 | `AGY_QUEUE_TTL` | `300` | 排队最大存活秒数，超时自动取消 |
 | `AGY_MAX_LOG_BYTES` | `10485760` | 单任务正文落盘上限（10 MiB），超限后持续排空管道防死锁 |
 | `AGY_DEFAULT_WAIT_SECONDS` | `15` | `wait_seconds=-1` 时的默认同步等待秒数 |
-| `AGY_MAX_WAIT_SECONDS` | `17` | 最大同步等待钳制值（`15..120`；默认 `17s` 避开 Gemini Desktop `20s` 硬超时） |
+| `AGY_MAX_WAIT_SECONDS` | `17` | 含入队在内的端到端同步等待上限（`15..120`；默认 `17s` 避开 Gemini Desktop `20s` 硬超时） |
+| `AGY_MCP_DB_BUSY_TIMEOUT_MS` | `2000` | MCP Bridge 的 SQLite 锁等待上限（`100..5000` 毫秒），超时返回可恢复的 `db_busy` |
 | `AGY_NOTIFY` | `1` | 是否启用 macOS 通知中心提醒（`0` 关闭） |
 | `AGY_NOTIFY_MIN_SECONDS` | `25` | 仅当命令实际运行 `>= 25s` 时弹通知，降低短命令打扰 |
 | `AGY_ALLOW_HOST_COMMANDS` | `1` | 设为 `0` 时 Worker 拒绝执行任何命令 |

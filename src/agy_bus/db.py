@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -33,8 +34,19 @@ class RequestIdConflictError(ValueError):
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[Path] = set()
+_DB_BUSY_TIMEOUT_MS: ContextVar[int | None] = ContextVar("agy_bus_db_busy_timeout_ms", default=None)
 
 DEFAULT_BUS_DIR = Path(__file__).resolve().parents[2] / ".agy_bus"
+
+
+@contextmanager
+def db_busy_timeout(timeout_ms: int) -> Iterator[None]:
+    """Temporarily override SQLite busy_timeout for DB calls in this context."""
+    token = _DB_BUSY_TIMEOUT_MS.set(max(50, int(timeout_ms)))
+    try:
+        yield
+    finally:
+        _DB_BUSY_TIMEOUT_MS.reset(token)
 
 
 def utc_now_iso() -> str:
@@ -170,16 +182,30 @@ def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
         _ensure_private_dir(base)
         _ensure_private_dir(base / "logs")
 
+    busy_ms = _DB_BUSY_TIMEOUT_MS.get()
+    if busy_ms is None:
+        busy_ms = 10000
+    timeout_sec = max(0.05, busy_ms / 1000.0)
+
     conn = sqlite3.connect(
         str(db_path),
-        timeout=10.0,
+        timeout=timeout_sec,
         isolation_level=None,
         check_same_thread=False,
     )
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute(f"PRAGMA busy_timeout={int(busy_ms)};")
     conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
+
+
+def _safe_rollback(conn: sqlite3.Connection) -> None:
+    """Rollback only if a transaction is active so BEGIN IMMEDIATE lock errors are never masked."""
+    if conn.in_transaction:
+        try:
+            conn.execute("ROLLBACK;")
+        except sqlite3.OperationalError:
+            pass
 
 
 @contextmanager
@@ -543,7 +569,7 @@ def enqueue_command(
             assert inserted is not None
             return _format_enqueued(_row_to_dict(inserted)), False
         except sqlite3.IntegrityError:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             if clean_request_id is not None and req_fp is not None:
                 existing = conn.execute(
                     "SELECT * FROM tasks WHERE request_id = ?;",
@@ -555,7 +581,7 @@ def enqueue_command(
         except RequestIdConflictError:
             raise
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -594,7 +620,7 @@ def update_task_workspace_keys(updates: dict[str, str], bus_dir: str | Path | No
             )
             conn.execute("COMMIT;")
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -622,7 +648,7 @@ def reject_legacy_tasks(bus_dir: str | Path | None = None) -> int:
             conn.execute("COMMIT;")
             return count
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -691,7 +717,7 @@ def expire_queued_tasks(
             conn.execute("COMMIT;")
             return len(expired_updates)
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -762,14 +788,14 @@ def claim_next_task(
                 (now, now, selected["id"]),
             )
             if cur.rowcount != 1:
-                conn.execute("ROLLBACK;")
+                _safe_rollback(conn)
                 return None
 
             claimed = conn.execute("SELECT * FROM tasks WHERE id = ?;", (selected["id"],)).fetchone()
             conn.execute("COMMIT;")
             return _row_to_dict(claimed) if claimed is not None else None
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -785,7 +811,7 @@ def set_task_pid(task_id: str, pid: int | None, bus_dir: str | Path | None = Non
             )
             conn.execute("COMMIT;")
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -853,7 +879,7 @@ def complete_task(
             )
             conn.execute("COMMIT;")
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -966,7 +992,7 @@ def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, An
                 "message": f"Cannot cancel task in '{row['status']}' state (already finished).",
             }
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -1079,7 +1105,7 @@ def recover_stale_tasks(bus_dir: str | Path | None = None) -> list[dict[str, Any
             conn.execute("COMMIT;")
             return recovered
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -1118,7 +1144,7 @@ def refresh_quarantined_workspaces(bus_dir: str | Path | None = None) -> list[di
             conn.execute("COMMIT;")
             return released
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -1149,7 +1175,7 @@ def unlock_workspace(
             conn.execute("COMMIT;")
             return [target] if cur.rowcount > 0 else []
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
 
@@ -1211,15 +1237,12 @@ def prune_tasks(
             for row in to_delete:
                 if logs_dir.is_symlink():
                     continue
-                log_file: Path | None = None
-                if validate_task_id(row["id"]):
-                    log_file = derive_log_path(row["id"], bus_dir)
-                elif row["log_path"]:
-                    candidate = Path(row["log_path"])
-                    if candidate.parent == logs_dir and not candidate.is_symlink():
-                        log_file = candidate
+                if not validate_task_id(row["id"]):
+                    # Strictly derive log paths from validated task_id; never trust raw DB log_path.
+                    continue
+                log_file = derive_log_path(row["id"], bus_dir)
 
-                if log_file is not None and log_file.is_file() and not log_file.is_symlink():
+                if log_file.is_file() and not log_file.is_symlink():
                     try:
                         size = log_file.stat().st_size
                     except OSError:
@@ -1239,7 +1262,7 @@ def prune_tasks(
                 )
             conn.execute("COMMIT;")
         except Exception:
-            conn.execute("ROLLBACK;")
+            _safe_rollback(conn)
             raise
 
     return {

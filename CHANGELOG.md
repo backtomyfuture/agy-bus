@@ -4,6 +4,25 @@ All notable changes to `agy-bus` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-21
+
+### Fixed
+
+- **Installer cwd regression (`install.sh`):** Replaced bare `.venv/bin/pytest -q` (which collected tests in the caller's `$PWD`) with a fast (<0.5s) self-check anchored to `PROJECT_DIR` and an explicit `--test` flag running `(cd "$PROJECT_DIR" && .venv/bin/pytest -q tests/)`.
+- **`--no-service` semantics (`install.sh`):** `--no-service` now skips `install-service` completely so `~/Library/LaunchAgents/com.local.agy-bus.worker.plist` is neither created nor modified.
+- **v0.3 pending shell migration (`src/agy_bus/db.py`):** Legacy v0.3 `pending` `kind='shell'` tasks without `queue_expires_at` are cancelled (`exit_code=-15`) during v2.0 schema migration so stale pre-upgrade commands never silently run.
+- **Live-orphan workspace quarantine (`src/agy_bus/db.py`, `worker.py`, `mcp_server.py`, `cli.py`):** Persisted `workspace_quarantine` across Worker restarts whenever crash recovery detects a still-live process group (`pgid_alive=True`), auto-releasing when the orphan exits and adding `agy-bus unlock [workspace | --all]`, plus `doctor` / `status` / `get_host_info` / pending `hint` visibility.
+- **Unified process-group lifecycle cleanup (`src/agy_bus/worker.py`):** Lifted process cleanup into a single `execute_task` `finally` guard with a 0ms `killpg(pgid, 0)` fast path, terminating lingering background children after normal exit, cancel/exit races, and post-`Popen` internal failures.
+- **Worker-authoritative `AGY_QUEUE_TTL` (`src/agy_bus/db.py`, `worker.py`, `mcp_server.py`):** MCP Bridge defers `queue_expires_at` to the Worker unless explicitly overridden in the bridge environment, so LaunchAgent plist `AGY_QUEUE_TTL` changes (shorter or longer) take real effect.
+- **End-to-end MCP call deadline & non-blocking DB access (`src/agy_bus/db.py`, `mcp_server.py`):** Enforced an absolute call-entry deadline deducting SQLite enqueue time from the wait window, moved async tool DB operations into `asyncio.to_thread` with a bounded `2000ms` bridge `busy_timeout` (`AGY_MCP_DB_BUSY_TIMEOUT_MS`), and returned structured retryable `db_busy` responses under lock contention.
+- **Strict `task_id`-only log access & cleanup (`src/agy_bus/output.py`, `cli.py`, `db.py`):** Removed legacy DB `log_path` fallbacks in `agy-bus logs` and `prune_tasks`, unifying CLI and MCP log reads onto `output.open_regular_log_readonly` (`O_NOFOLLOW | O_NONBLOCK` + `S_ISREG`).
+
+### Documentation
+
+- Clarified `request_id` idempotency retention window (active while the task remains in history, default 14d / ≥50 newest tasks), POSIX process-group cleanup boundaries, `--test`, `agy-bus unlock`, and `AGY_MCP_DB_BUSY_TIMEOUT_MS`.
+
+---
+
 ## [2.0.0] - 2026-12-21
 
 ### Breaking Changes

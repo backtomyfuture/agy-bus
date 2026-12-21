@@ -9,8 +9,9 @@ import re
 import stat
 import threading
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Iterator
 
 from agy_bus import db
 
@@ -709,6 +710,29 @@ def _open_log(path: str, flags: int) -> int:
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
+@contextmanager
+def open_regular_log_readonly(
+    path: Path,
+    *,
+    mode: str = "rb",
+    expected_dir: Path | None = None,
+    encoding: str | None = None,
+    errors: str | None = None,
+) -> Iterator[tuple[Any, os.stat_result]]:
+    """Open a regular log file safely with O_NOFOLLOW | O_NONBLOCK and S_ISREG fstat verification."""
+    if expected_dir is not None and expected_dir.is_symlink():
+        raise OSError(f"Refusing symlinked logs directory: {expected_dir}")
+    kwargs: dict[str, Any] = {"opener": _open_log}
+    if "b" not in mode:
+        kwargs["encoding"] = encoding or "utf-8"
+        kwargs["errors"] = errors or "replace"
+    with open(path, mode, **kwargs) as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"Refusing non-regular log file: {path}")
+        yield fh, info
+
+
 def read_output(
     task_id: str,
     start_line: int = 0,
@@ -772,10 +796,7 @@ def read_output(
         return {"error": "invalid_parameters"}
 
     try:
-        with open(path, "rb", opener=_open_log) as fh:
-            info = os.fstat(fh.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                return {"error": "log_unavailable"}
+        with open_regular_log_readonly(path, mode="rb", expected_dir=logs) as (fh, info):
             start, end, is_partial = _bounds(fh, task_id, info.st_size, live)
             if is_partial:
                 if search and effective_start > 1:
