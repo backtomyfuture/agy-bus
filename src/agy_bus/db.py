@@ -1,25 +1,40 @@
-"""SQLite WAL state layer, atomic task claiming, retention pruning, and capabilities cache for agy-bus."""
+"""SQLite WAL state layer, private permissions, idempotent queueing, and workspace mutex for agy-bus."""
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled")
-VALID_MODES = ("accept-edits", "auto", "plan")
-VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-VALID_KINDS = ("agy", "shell")
+VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled", "timed_out", "interrupted")
+TERMINAL_STATUSES = ("done", "failed", "cancelled", "timed_out", "interrupted")
+TASK_ID_RE = re.compile(r"^task_\d+_[0-9a-f]{8}$")
+REQUEST_ID_MAX_LEN = 128
+MAX_COMMAND_BYTES = 128 * 1024
+MAX_TIMEOUT_SECONDS = 3600
+MAX_VALID_PID = 2_147_483_647
+
+
+class RequestIdConflictError(ValueError):
+    """Raised when a request_id is reused with different command/cwd/timeout."""
+
+    def __init__(self, existing_task_id: str, message: str) -> None:
+        super().__init__(message)
+        self.existing_task_id = existing_task_id
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[Path] = set()
+
+DEFAULT_BUS_DIR = Path(__file__).resolve().parents[2] / ".agy_bus"
 
 
 def utc_now_iso() -> str:
@@ -33,16 +48,33 @@ def canonicalize_cwd(cwd: str) -> str:
     return os.path.realpath(expanded)
 
 
-DEFAULT_BUS_DIR = Path(__file__).resolve().parents[2] / ".agy_bus"
+def validate_task_id(task_id: Any) -> bool:
+    """Validate that task_id strictly matches task_<unix>_<8 hex chars>."""
+    return isinstance(task_id, str) and bool(TASK_ID_RE.fullmatch(task_id))
+
+
+def _ensure_private_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked directory: {path}")
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked directory: {path}")
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _ensure_private_file(path: Path) -> None:
+    try:
+        if path.exists() and not path.is_symlink():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def get_bus_dir(bus_dir: str | Path | None = None) -> Path:
-    """Resolve the agy-bus data directory from argument or AGY_BUS_DIR env var.
-
-    Defaults to `<project_root>/.agy_bus` so that sandboxed Local MCP servers
-    (which can only access connected folders) and the background Worker share
-    the same SQLite database without requiring Full File Access.
-    """
+    """Resolve the agy-bus data directory from argument or AGY_BUS_DIR env var."""
     if bus_dir is not None:
         return Path(os.path.expanduser(str(bus_dir))).resolve()
     env_dir = os.environ.get("AGY_BUS_DIR")
@@ -61,25 +93,62 @@ def get_logs_dir(bus_dir: str | Path | None = None) -> Path:
     return get_bus_dir(bus_dir) / "logs"
 
 
-def get_capabilities_path(bus_dir: str | Path | None = None) -> Path:
-    """Return the path to the Worker-maintained capabilities & heartbeat JSON file."""
-    return get_bus_dir(bus_dir) / "capabilities.json"
+def get_host_state_path(bus_dir: str | Path | None = None) -> Path:
+    """Return the path to the Worker-maintained host_state.json file."""
+    return get_bus_dir(bus_dir) / "host_state.json"
 
 
-def write_capabilities(payload: dict[str, Any], bus_dir: str | Path | None = None) -> Path:
-    """Atomically write Worker capabilities and heartbeat metadata to capabilities.json."""
-    path = get_capabilities_path(bus_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+def get_worker_lock_path(bus_dir: str | Path | None = None) -> Path:
+    """Return the path to the single-instance worker.lock file."""
+    return get_bus_dir(bus_dir) / "worker.lock"
+
+
+def get_env_refresh_marker_path(bus_dir: str | Path | None = None) -> Path:
+    """Return the path to the refresh_env.request marker file."""
+    return get_bus_dir(bus_dir) / "refresh_env.request"
+
+
+def derive_log_path(task_id: str, bus_dir: str | Path | None = None) -> Path:
+    """Derive a task log path strictly from get_logs_dir() and a validated task_id."""
+    if not validate_task_id(task_id):
+        raise ValueError(f"Invalid task_id: {task_id!r}")
+    return get_logs_dir(bus_dir) / f"{task_id}.log"
+
+
+def _write_private_atomic(path: Path, data: bytes) -> Path:
+    _ensure_private_dir(path.parent)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(
+        str(tmp_path),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+        _ensure_private_file(tmp_path)
+        os.replace(tmp_path, path)
+        _ensure_private_file(path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path
 
 
-def read_capabilities(bus_dir: str | Path | None = None) -> dict[str, Any] | None:
-    """Read cached Worker capabilities metadata, or return None if unavailable."""
-    path = get_capabilities_path(bus_dir)
-    if not path.is_file():
+def write_host_state(payload: dict[str, Any], bus_dir: str | Path | None = None) -> Path:
+    """Atomically write Worker runtime metadata to host_state.json with 0600 permissions."""
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    return _write_private_atomic(get_host_state_path(bus_dir), raw)
+
+
+def read_host_state(bus_dir: str | Path | None = None) -> dict[str, Any] | None:
+    """Read cached Worker host_state.json, or return None if unavailable."""
+    path = get_host_state_path(bus_dir)
+    if not path.is_file() or path.is_symlink():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -88,22 +157,23 @@ def read_capabilities(bus_dir: str | Path | None = None) -> dict[str, Any] | Non
         return None
 
 
-def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
-    """Open a lightweight SQLite connection with per-connection pragmas.
+def request_env_refresh(bus_dir: str | Path | None = None) -> Path:
+    """Create the refresh_env.request marker file so the running Worker reloads L2 env."""
+    return _write_private_atomic(get_env_refresh_marker_path(bus_dir), utc_now_iso().encode("utf-8"))
 
-    WAL mode is persisted on the database file once during `init_db()` so hot
-    polling paths avoid repeated `PRAGMA journal_mode=WAL` write checks.
-    """
+
+def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
+    """Open a lightweight SQLite connection with per-connection pragmas."""
     base = get_bus_dir(bus_dir)
     db_path = base / "bus.db"
     if db_path not in _INITIALIZED_DB_PATHS:
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "logs").mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(base)
+        _ensure_private_dir(base / "logs")
 
     conn = sqlite3.connect(
         str(db_path),
         timeout=10.0,
-        isolation_level=None,  # Explicit transaction management (BEGIN IMMEDIATE)
+        isolation_level=None,
         check_same_thread=False,
     )
     conn.row_factory = sqlite3.Row
@@ -114,7 +184,6 @@ def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
 
 @contextmanager
 def _db_conn(bus_dir: str | Path | None = None) -> Iterator[sqlite3.Connection]:
-    """Ensure the DB is initialized (cached per process) and yield a managed connection."""
     init_db(bus_dir)
     conn = connect_db(bus_dir)
     try:
@@ -124,9 +193,10 @@ def _db_conn(bus_dir: str | Path | None = None) -> Iterator[sqlite3.Connection]:
 
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:
-    """Add newer optional columns to existing bus.db files safely."""
+    """Incrementally add missing legacy v0.3 and new v2.0 columns to existing bus.db files."""
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
     migrations = (
+        # Preserved legacy v0.3 columns so historical rows remain readable
         ("model", "TEXT"),
         ("effort", "TEXT"),
         ("agent", "TEXT"),
@@ -146,6 +216,17 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ("token_usage", "TEXT"),
         ("denied_actions", "TEXT"),
         ("kind", "TEXT NOT NULL DEFAULT 'agy'"),
+        # v2.0 columns
+        ("workspace_key", "TEXT"),
+        ("request_id", "TEXT"),
+        ("request_fingerprint", "TEXT"),
+        ("queue_expires_at", "TEXT"),
+        ("output_lines", "INTEGER"),
+        ("log_bytes", "INTEGER"),
+        ("log_capped", "INTEGER NOT NULL DEFAULT 0"),
+        ("readable_lines", "INTEGER"),
+        ("truncated", "INTEGER NOT NULL DEFAULT 0"),
+        ("evidence_json", "TEXT"),
     )
     for col, col_type in migrations:
         if col not in existing:
@@ -153,7 +234,7 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
 
 
 def init_db(bus_dir: str | Path | None = None) -> Path:
-    """Ensure bus directories, WAL mode, and the tasks table exist (idempotent per process)."""
+    """Ensure private bus directories, WAL mode, schema migrations, and indexes exist."""
     db_path = get_db_path(bus_dir)
     if db_path in _INITIALIZED_DB_PATHS and db_path.is_file():
         return db_path
@@ -164,8 +245,8 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
         _INITIALIZED_DB_PATHS.discard(db_path)
 
         base = db_path.parent
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "logs").mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(base)
+        _ensure_private_dir(base / "logs")
 
         conn = connect_db(bus_dir)
         try:
@@ -174,11 +255,11 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                 """
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL DEFAULT 'agy',
+                    kind TEXT NOT NULL DEFAULT 'shell',
                     prompt TEXT NOT NULL,
                     cwd TEXT NOT NULL,
-                    mode TEXT NOT NULL DEFAULT 'accept-edits',
-                    use_sandbox INTEGER NOT NULL DEFAULT 1,
+                    mode TEXT NOT NULL DEFAULT 'shell',
+                    use_sandbox INTEGER NOT NULL DEFAULT 0,
                     conversation_id TEXT,
                     model TEXT,
                     effort TEXT,
@@ -202,6 +283,16 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                     git_diff_stat TEXT,
                     token_usage TEXT,
                     denied_actions TEXT,
+                    workspace_key TEXT,
+                    request_id TEXT,
+                    request_fingerprint TEXT,
+                    queue_expires_at TEXT,
+                    output_lines INTEGER,
+                    log_bytes INTEGER,
+                    log_capped INTEGER NOT NULL DEFAULT 0,
+                    readable_lines INTEGER,
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    evidence_json TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -214,38 +305,29 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
                 ON tasks (status, created_at);
                 """
             )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_request_id
+                ON tasks (request_id)
+                WHERE request_id IS NOT NULL;
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tasks_cwd_created
+                ON tasks (cwd, created_at DESC);
+                """
+            )
         finally:
             conn.close()
+
+        for suffix in ("", "-wal", "-shm"):
+            _ensure_private_file(Path(f"{db_path}{suffix}"))
         _INITIALIZED_DB_PATHS.add(db_path)
     return db_path
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-    data = dict(row)
-    data["kind"] = data.get("kind") or "agy"
-    data["use_sandbox"] = bool(data["use_sandbox"])
-    data["continue_latest"] = bool(data.get("continue_latest", 0))
-    data["disable_slash_commands"] = bool(data.get("disable_slash_commands", 0))
-    data["remote_agent"] = bool(data.get("remote_agent", 0))
-    data["skip_permissions"] = bool(data.get("skip_permissions", 0))
-    data["cancel_requested"] = bool(data.get("cancel_requested", 0))
-    raw_dirs = data.get("add_dirs")
-    if isinstance(raw_dirs, str) and raw_dirs:
-        try:
-            data["add_dirs"] = json.loads(raw_dirs)
-        except json.JSONDecodeError:
-            data["add_dirs"] = []
-    else:
-        data["add_dirs"] = []
-    data["token_usage"] = _parse_json_column(data.get("token_usage"), default=None)
-    data["denied_actions"] = _parse_json_column(data.get("denied_actions"), default=[])
-    if data["denied_actions"] is None:
-        data["denied_actions"] = []
-    return data
-
-
 def _parse_json_column(raw: Any, default: Any) -> Any:
-    """Decode a JSON text column, returning default when empty or invalid."""
     if raw is None or raw == "":
         return default
     if not isinstance(raw, str):
@@ -256,188 +338,338 @@ def _parse_json_column(raw: Any, default: Any) -> Any:
         return default
 
 
-def _validate_inline_json_or_path(value: str | None, field_name: str) -> str | None:
-    if not value or not value.strip():
+def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    data["kind"] = data.get("kind") or "agy"
+    data["use_sandbox"] = bool(data.get("use_sandbox", 0))
+    data["cancel_requested"] = bool(data.get("cancel_requested", 0))
+    data["truncated"] = bool(data.get("truncated", 0))
+    data["log_capped"] = bool(data.get("log_capped", 0))
+    parsed_evidence = _parse_json_column(data.get("evidence_json"), default=None)
+    data["evidence"] = parsed_evidence if isinstance(parsed_evidence, dict) else None
+    return data
+
+
+def _validate_request_id(request_id: str | None) -> str | None:
+    if request_id is None:
         return None
-    cleaned = value.strip()
-    if cleaned.startswith("{"):
-        try:
-            parsed = json.loads(cleaned)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{field_name} looks like inline JSON but is invalid: {exc}") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError(f"{field_name} inline JSON must be a JSON object")
+    if not isinstance(request_id, str):
+        raise ValueError("request_id must be a string")
+    cleaned = request_id.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > REQUEST_ID_MAX_LEN:
+        raise ValueError(f"request_id must be <= {REQUEST_ID_MAX_LEN} characters")
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("request_id must not contain whitespace or control characters")
     return cleaned
 
 
-def enqueue_task(
-    prompt: str,
-    cwd: str,
-    mode: str = "accept-edits",
-    use_sandbox: bool = True,
-    conversation_id: str | None = None,
-    model: str | None = None,
-    effort: str | None = None,
-    agent: str | None = None,
-    add_dirs: Iterable[str] | None = None,
-    json_schema: str | None = None,
-    continue_latest: bool = False,
-    timeout_seconds: int | None = None,
-    disable_slash_commands: bool = False,
-    settings: str | None = None,
-    project: str | None = None,
-    remote_agent: bool = False,
-    skip_permissions: bool = False,
-    kind: str = "agy",
-    bus_dir: str | Path | None = None,
+def _format_enqueued(row_dict: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **row_dict,
+        "task_id": row_dict["id"],
+    }
+
+
+def _request_fingerprint(command: str, canonical_cwd: str, timeout_seconds: int) -> str:
+    payload = json.dumps(
+        [command, canonical_cwd, timeout_seconds],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _check_request_id_match(
+    existing: sqlite3.Row,
+    clean_request_id: str,
+    expected_fp: str,
 ) -> dict[str, Any]:
-    """Validate inputs and enqueue a new pending task."""
-    if kind not in VALID_KINDS:
-        raise ValueError(f"kind must be one of {VALID_KINDS}, got: {kind!r}")
-    if not prompt or not prompt.strip():
-        raise ValueError("prompt must be a non-empty string")
-    if not cwd or not cwd.strip():
-        raise ValueError("cwd must be a non-empty directory path")
-    if mode not in VALID_MODES:
-        raise ValueError(f"mode must be one of {VALID_MODES}, got: {mode!r}")
+    existing_dict = _row_to_dict(existing)
+    existing_fp = existing_dict.get("request_fingerprint")
+    if isinstance(existing_fp, str) and existing_fp and existing_fp != expected_fp:
+        raise RequestIdConflictError(
+            existing_dict["id"],
+            f"request_id {clean_request_id!r} already used with different command/cwd/timeout "
+            f"(existing task_id={existing_dict['id']})",
+        )
+    return _format_enqueued(existing_dict)
 
-    clean_conv_id = conversation_id.strip() if conversation_id and conversation_id.strip() else None
-    if continue_latest and clean_conv_id:
-        raise ValueError("continue_latest and conversation_id are mutually exclusive; specify only one")
 
-    clean_effort = effort.strip() if effort and effort.strip() else None
-    if clean_effort is not None and clean_effort not in VALID_EFFORTS:
-        raise ValueError(f"effort must be one of {VALID_EFFORTS}, got: {effort!r}")
+def enqueue_command(
+    command: str,
+    cwd: str,
+    timeout_seconds: int = 120,
+    queue_ttl_seconds: int = 300,
+    request_id: str | None = None,
+    workspace_key: str | None = None,
+    bus_dir: str | Path | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Validate and enqueue a host shell command, returning (task_dict, deduplicated)."""
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command must be a non-empty string")
+    if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
+        raise ValueError(f"command exceeds maximum size of {MAX_COMMAND_BYTES} bytes")
+    if not isinstance(cwd, str) or not cwd.strip():
+        raise ValueError("cwd must be a non-empty absolute directory path")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cwd):
+        raise ValueError("cwd must not contain control characters")
+    expanded_cwd = os.path.expanduser(cwd.strip())
+    if not os.path.isabs(expanded_cwd):
+        raise ValueError(f"cwd must be an absolute path, got: {cwd!r}")
+    normalized_cwd = os.path.realpath(expanded_cwd)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in normalized_cwd):
+        raise ValueError("cwd must not contain control characters")
 
-    clean_timeout: int | None = None
-    if timeout_seconds is not None and int(timeout_seconds) != 0:
-        if int(timeout_seconds) < 0:
-            raise ValueError(f"timeout_seconds must be >= 0, got: {timeout_seconds!r}")
-        clean_timeout = int(timeout_seconds)
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
+        raise ValueError("timeout_seconds must be an integer")
+    if not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"timeout_seconds must be between 1 and {MAX_TIMEOUT_SECONDS}, got: {timeout_seconds}")
 
-    clean_model = model.strip() if model and model.strip() else None
-    clean_agent = agent.strip() if agent and agent.strip() else None
-    clean_project = project.strip() if project and project.strip() else None
-    clean_schema = _validate_inline_json_or_path(json_schema, "json_schema")
-    clean_settings = _validate_inline_json_or_path(settings, "settings")
-    clean_dirs = [canonicalize_cwd(d) for d in (add_dirs or ()) if d and d.strip()]
-    dirs_json = json.dumps(clean_dirs, ensure_ascii=False) if clean_dirs else None
+    if isinstance(queue_ttl_seconds, bool) or not isinstance(queue_ttl_seconds, int):
+        raise ValueError("queue_ttl_seconds must be an integer")
+    if queue_ttl_seconds < 1:
+        raise ValueError(f"queue_ttl_seconds must be >= 1, got: {queue_ttl_seconds}")
 
-    normalized_cwd = canonicalize_cwd(cwd)
+    clean_request_id = _validate_request_id(request_id)
+    req_fp = _request_fingerprint(command, normalized_cwd, timeout_seconds) if clean_request_id else None
+    ws_key = canonicalize_cwd(workspace_key) if workspace_key else None
 
     task_id = f"task_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-    log_path = str(get_logs_dir(bus_dir) / f"{task_id}.log")
-    now = utc_now_iso()
+    log_path = str(derive_log_path(task_id, bus_dir))
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat(timespec="milliseconds")
+    queue_expires_at = (now_dt + timedelta(seconds=queue_ttl_seconds)).isoformat(timespec="milliseconds")
 
     with _db_conn(bus_dir) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            if clean_request_id is not None and req_fp is not None:
+                existing = conn.execute(
+                    "SELECT * FROM tasks WHERE request_id = ?;",
+                    (clean_request_id,),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("COMMIT;")
+                    return _check_request_id_match(existing, clean_request_id, req_fp), True
+
             conn.execute(
                 """
                 INSERT INTO tasks (
-                    id, kind, prompt, cwd, mode, use_sandbox, conversation_id,
-                    model, effort, agent, add_dirs,
-                    json_schema, continue_latest, timeout_seconds,
-                    disable_slash_commands, settings, project,
-                    remote_agent, skip_permissions,
-                    status, exit_code, summary, log_path,
-                    started_at, pid, cancel_requested, git_diff_stat,
+                    id, kind, prompt, cwd, mode, use_sandbox,
+                    timeout_seconds, status, exit_code, summary, log_path,
+                    started_at, pid, cancel_requested,
+                    workspace_key, request_id, request_fingerprint, queue_expires_at,
+                    output_lines, log_bytes, log_capped, readable_lines, truncated, evidence_json,
                     created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?,
+                    ?, 'shell', ?, ?, 'shell', 0,
+                    ?, 'pending', NULL, NULL, ?,
+                    NULL, NULL, 0,
                     ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?,
-                    'pending', NULL, NULL, ?,
-                    NULL, NULL, 0, NULL,
+                    NULL, NULL, 0, NULL, 0, NULL,
                     ?, ?
                 );
                 """,
                 (
                     task_id,
-                    kind,
-                    prompt,
+                    command,
                     normalized_cwd,
-                    mode,
-                    1 if use_sandbox else 0,
-                    clean_conv_id,
-                    clean_model,
-                    clean_effort,
-                    clean_agent,
-                    dirs_json,
-                    clean_schema,
-                    1 if continue_latest else 0,
-                    clean_timeout,
-                    1 if disable_slash_commands else 0,
-                    clean_settings,
-                    clean_project,
-                    1 if remote_agent else 0,
-                    1 if skip_permissions else 0,
+                    timeout_seconds,
                     log_path,
+                    ws_key,
+                    clean_request_id,
+                    req_fp,
+                    queue_expires_at,
                     now,
                     now,
                 ),
+            )
+            inserted = conn.execute("SELECT * FROM tasks WHERE id = ?;", (task_id,)).fetchone()
+            conn.execute("COMMIT;")
+            assert inserted is not None
+            return _format_enqueued(_row_to_dict(inserted)), False
+        except sqlite3.IntegrityError:
+            conn.execute("ROLLBACK;")
+            if clean_request_id is not None and req_fp is not None:
+                existing = conn.execute(
+                    "SELECT * FROM tasks WHERE request_id = ?;",
+                    (clean_request_id,),
+                ).fetchone()
+                if existing is not None:
+                    return _check_request_id_match(existing, clean_request_id, req_fp), True
+            raise
+        except RequestIdConflictError:
+            raise
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def list_pending_shell_cwds(
+    bus_dir: str | Path | None = None,
+    only_unresolved: bool = False,
+) -> list[tuple[str, str, str | None]]:
+    """Return (task_id, cwd, workspace_key) for pending shell tasks."""
+    extra = "AND (workspace_key IS NULL OR workspace_key = '')" if only_unresolved else ""
+    with _db_conn(bus_dir) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id, cwd, workspace_key FROM tasks
+            WHERE status = 'pending' AND kind = 'shell' {extra}
+            ORDER BY created_at ASC, rowid ASC;
+            """
+        ).fetchall()
+        return [(r["id"], r["cwd"], r["workspace_key"]) for r in rows]
+
+
+def update_task_workspace_keys(updates: dict[str, str], bus_dir: str | Path | None = None) -> None:
+    """Update workspace_key for pending tasks once Git worktree roots are resolved."""
+    if not updates:
+        return
+    now = utc_now_iso()
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.executemany(
+                """
+                UPDATE tasks
+                SET workspace_key = ?, updated_at = ?
+                WHERE id = ? AND status = 'pending';
+                """,
+                [(canonicalize_cwd(wk), now, tid) for tid, wk in updates.items()],
             )
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
             raise
 
-    return {
-        "task_id": task_id,
-        "kind": kind,
-        "status": "pending",
-        "log_path": log_path,
-        "cwd": normalized_cwd,
-        "mode": mode,
-        "use_sandbox": bool(use_sandbox),
-        "conversation_id": clean_conv_id,
-        "model": clean_model,
-        "effort": clean_effort,
-        "agent": clean_agent,
-        "add_dirs": clean_dirs,
-        "json_schema": clean_schema,
-        "continue_latest": bool(continue_latest),
-        "timeout_seconds": clean_timeout,
-        "disable_slash_commands": bool(disable_slash_commands),
-        "settings": clean_settings,
-        "project": clean_project,
-        "remote_agent": bool(remote_agent),
-        "skip_permissions": bool(skip_permissions),
-        "created_at": now,
-    }
+
+def reject_legacy_tasks(bus_dir: str | Path | None = None) -> int:
+    """Fail any pending non-shell legacy tasks so they are never executed via bash."""
+    now = utc_now_iso()
+    msg = "Rejected legacy non-shell task: agy-bus v2.0 removed non-shell execution."
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'failed',
+                    exit_code = -4,
+                    pid = NULL,
+                    summary = ?,
+                    updated_at = ?
+                WHERE status = 'pending'
+                  AND COALESCE(kind, '') != 'shell';
+                """,
+                (msg, now),
+            )
+            count = cur.rowcount
+            conn.execute("COMMIT;")
+            return count
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def expire_queued_tasks(now_iso: str | None = None, bus_dir: str | Path | None = None) -> int:
+    """Cancel pending shell tasks whose queue_expires_at is malformed or has elapsed."""
+    cutoff_str = now_iso or utc_now_iso()
+    cutoff_dt = _parse_iso_utc(cutoff_str) or datetime.now(timezone.utc)
+    now = cutoff_dt.isoformat(timespec="milliseconds")
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            rows = conn.execute(
+                """
+                SELECT id, queue_expires_at FROM tasks
+                WHERE status = 'pending'
+                  AND kind = 'shell'
+                  AND queue_expires_at IS NOT NULL;
+                """
+            ).fetchall()
+            expired_updates: list[tuple[str, str, str]] = []
+            for row in rows:
+                exp_dt = _parse_iso_utc(row["queue_expires_at"])
+                if exp_dt is None:
+                    expired_updates.append(("Queued command had malformed queue_expires_at.", now, row["id"]))
+                elif exp_dt < cutoff_dt:
+                    expired_updates.append(("Queued command expired before execution.", now, row["id"]))
+            if expired_updates:
+                conn.executemany(
+                    """
+                    UPDATE tasks
+                    SET status = 'cancelled',
+                        exit_code = -15,
+                        pid = NULL,
+                        summary = ?,
+                        updated_at = ?
+                    WHERE id = ? AND status = 'pending';
+                    """,
+                    expired_updates,
+                )
+            conn.execute("COMMIT;")
+            return len(expired_updates)
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
 
 
 def claim_next_task(
-    busy_cwds: Iterable[str] = (),
+    busy_workspaces: Iterable[str] = (),
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
-    """Atomically claim the oldest pending task whose cwd is not currently busy."""
-    busy_set = {canonicalize_cwd(c) for c in busy_cwds if c}
+    """Atomically claim the oldest runnable pending shell task whose workspace_key is resolved and free."""
+    busy_set = {canonicalize_cwd(w) for w in busy_workspaces if w}
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat(timespec="milliseconds")
 
     with _db_conn(bus_dir) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE;")
-
-            # Also guard against any running task already recorded in SQLite
             running_rows = conn.execute(
-                "SELECT DISTINCT cwd FROM tasks WHERE status = 'running';"
+                "SELECT DISTINCT COALESCE(NULLIF(workspace_key, ''), cwd) AS wk FROM tasks WHERE status = 'running';"
             ).fetchall()
             for r in running_rows:
-                busy_set.add(canonicalize_cwd(r["cwd"]))
+                if r["wk"]:
+                    busy_set.add(canonicalize_cwd(r["wk"]))
 
             pending_rows = conn.execute(
                 """
                 SELECT * FROM tasks
                 WHERE status = 'pending'
+                  AND kind = 'shell'
+                  AND workspace_key IS NOT NULL
+                  AND workspace_key != ''
                 ORDER BY created_at ASC, rowid ASC;
                 """
             ).fetchall()
 
             selected: sqlite3.Row | None = None
             for row in pending_rows:
-                if canonicalize_cwd(row["cwd"]) not in busy_set:
+                exp_raw = row["queue_expires_at"]
+                if exp_raw is not None:
+                    exp_dt = _parse_iso_utc(exp_raw)
+                    if exp_dt is None or exp_dt < now_dt:
+                        continue
+                ws = row["workspace_key"]
+                if not ws:
+                    continue
+                if canonicalize_cwd(ws) not in busy_set:
                     selected = row
                     break
 
@@ -445,14 +677,13 @@ def claim_next_task(
                 conn.execute("COMMIT;")
                 return None
 
-            now = utc_now_iso()
             cur = conn.execute(
                 """
                 UPDATE tasks
                 SET status = 'running',
                     started_at = ?,
                     updated_at = ?
-                WHERE id = ? AND status = 'pending';
+                WHERE id = ? AND status = 'pending' AND kind = 'shell' AND workspace_key IS NOT NULL AND workspace_key != '';
                 """,
                 (now, now, selected["id"]),
             )
@@ -460,10 +691,7 @@ def claim_next_task(
                 conn.execute("ROLLBACK;")
                 return None
 
-            claimed = conn.execute(
-                "SELECT * FROM tasks WHERE id = ?;",
-                (selected["id"],),
-            ).fetchone()
+            claimed = conn.execute("SELECT * FROM tasks WHERE id = ?;", (selected["id"],)).fetchone()
             conn.execute("COMMIT;")
             return _row_to_dict(claimed) if claimed is not None else None
         except Exception:
@@ -471,22 +699,14 @@ def claim_next_task(
             raise
 
 
-def set_task_pid(
-    task_id: str,
-    pid: int | None,
-    bus_dir: str | Path | None = None,
-) -> None:
+def set_task_pid(task_id: str, pid: int | None, bus_dir: str | Path | None = None) -> None:
     """Record or clear the active subprocess PID for a running task."""
     now = utc_now_iso()
     with _db_conn(bus_dir) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE;")
             conn.execute(
-                """
-                UPDATE tasks
-                SET pid = ?, updated_at = ?
-                WHERE id = ?;
-                """,
+                "UPDATE tasks SET pid = ?, updated_at = ? WHERE id = ?;",
                 (pid, now, task_id),
             )
             conn.execute("COMMIT;")
@@ -495,10 +715,7 @@ def set_task_pid(
             raise
 
 
-def is_cancel_requested(
-    task_id: str,
-    bus_dir: str | Path | None = None,
-) -> bool:
+def is_cancel_requested(task_id: str, bus_dir: str | Path | None = None) -> bool:
     """Return True if cancellation has been requested for the given task."""
     with _db_conn(bus_dir) as conn:
         row = conn.execute(
@@ -513,19 +730,19 @@ def complete_task(
     status: str,
     exit_code: int | None,
     summary: str,
-    conversation_id: str | None = None,
-    git_diff_stat: str | None = None,
-    token_usage: dict[str, Any] | None = None,
-    denied_actions: list[str] | None = None,
+    output_lines: int | None = None,
+    log_bytes: int | None = None,
+    truncated: bool = False,
+    evidence: dict[str, Any] | None = None,
     bus_dir: str | Path | None = None,
+    log_capped: bool = False,
+    readable_lines: int | None = None,
 ) -> None:
-    """Mark a running task as done, failed, or cancelled and persist summary/diff metadata."""
-    if status not in ("done", "failed", "cancelled"):
-        raise ValueError(f"Terminal status must be 'done', 'failed', or 'cancelled', got: {status!r}")
+    """Transition a task to one of TERMINAL_STATUSES and store bounded summary/evidence metadata."""
+    if status not in TERMINAL_STATUSES:
+        raise ValueError(f"Terminal status must be one of {TERMINAL_STATUSES}, got: {status!r}")
 
-    usage_json = json.dumps(token_usage, ensure_ascii=False) if token_usage else None
-    denied_json = json.dumps(denied_actions, ensure_ascii=False) if denied_actions else None
-
+    evidence_json = json.dumps(evidence, ensure_ascii=False) if evidence is not None else None
     now = utc_now_iso()
     with _db_conn(bus_dir) as conn:
         try:
@@ -536,15 +753,29 @@ def complete_task(
                 SET status = ?,
                     exit_code = ?,
                     summary = ?,
-                    conversation_id = COALESCE(?, conversation_id),
-                    git_diff_stat = COALESCE(?, git_diff_stat),
-                    token_usage = COALESCE(?, token_usage),
-                    denied_actions = COALESCE(?, denied_actions),
+                    output_lines = ?,
+                    log_bytes = ?,
+                    log_capped = ?,
+                    readable_lines = ?,
+                    truncated = ?,
+                    evidence_json = ?,
                     pid = NULL,
                     updated_at = ?
                 WHERE id = ?;
                 """,
-                (status, exit_code, summary, conversation_id, git_diff_stat, usage_json, denied_json, now, task_id),
+                (
+                    status,
+                    exit_code,
+                    summary,
+                    output_lines,
+                    log_bytes,
+                    1 if log_capped else 0,
+                    readable_lines,
+                    1 if truncated else 0,
+                    evidence_json,
+                    now,
+                    task_id,
+                ),
             )
             conn.execute("COMMIT;")
         except Exception:
@@ -562,33 +793,36 @@ def get_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, Any] 
 def list_tasks(
     limit: int = 10,
     status: str | None = None,
+    cwd: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """List recent tasks ordered by creation time descending."""
+    """List recent tasks ordered by creation time descending with optional status and cwd filters."""
     if status is not None and status not in VALID_STATUSES:
         raise ValueError(f"status must be one of {VALID_STATUSES}, got: {status!r}")
     safe_limit = max(1, min(int(limit), 200))
 
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(status)
+    if cwd is not None and cwd.strip():
+        clauses.append("cwd = ?")
+        params.append(canonicalize_cwd(cwd))
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(safe_limit)
+
     with _db_conn(bus_dir) as conn:
-        if status is not None:
-            rows = conn.execute(
-                """
-                SELECT * FROM tasks
-                WHERE status = ?
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT ?;
-                """,
-                (status, safe_limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT * FROM tasks
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT ?;
-                """,
-                (safe_limit,),
-            ).fetchall()
+        rows = conn.execute(
+            f"""
+            SELECT * FROM tasks
+            {where_sql}
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?;
+            """,
+            params,
+        ).fetchall()
         return [_row_to_dict(r) for r in rows]
 
 
@@ -617,6 +851,7 @@ def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, An
                     UPDATE tasks
                     SET status = 'cancelled',
                         cancel_requested = 1,
+                        exit_code = -15,
                         summary = 'Cancelled by user before execution.',
                         updated_at = ?
                     WHERE id = ? AND status = 'pending';
@@ -646,7 +881,7 @@ def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, An
                     "task_id": task_id,
                     "cancelled": True,
                     "status": "cancelling",
-                    "message": "Cancellation requested for running task; Worker will terminate the process shortly.",
+                    "message": "Cancellation requested for running task; Worker will terminate the process group shortly.",
                 }
 
             conn.execute("COMMIT;")
@@ -661,32 +896,115 @@ def cancel_task(task_id: str, bus_dir: str | Path | None = None) -> dict[str, An
             raise
 
 
-def recover_stale_tasks(
-    reason: str = "Worker restarted while task was running; marked as failed for safety.",
-    bus_dir: str | Path | None = None,
-) -> int:
-    """Mark any leftover 'running' tasks from a crashed worker as 'failed'."""
+def _is_valid_pgid(pid: Any) -> bool:
+    return isinstance(pid, int) and not isinstance(pid, bool) and 1 <= pid <= MAX_VALID_PID
+
+
+def _is_pgid_alive(pid: Any) -> bool:
+    if not _is_valid_pgid(pid):
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OverflowError, ValueError, OSError):
+        return False
+
+
+def recover_stale_tasks(bus_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    """Mark leftover 'running' tasks as 'interrupted' and report any still-live process groups."""
     now = utc_now_iso()
+    recovered: list[dict[str, Any]] = []
     with _db_conn(bus_dir) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            cur = conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'failed',
-                    pid = NULL,
-                    summary = COALESCE(NULLIF(summary, ''), ?),
-                    updated_at = ?
-                WHERE status = 'running';
-                """,
-                (reason, now),
-            )
-            count = cur.rowcount
+            rows = conn.execute(
+                "SELECT id, cwd, pid, workspace_key FROM tasks WHERE status = 'running';"
+            ).fetchall()
+            for row in rows:
+                try:
+                    pid = row["pid"]
+                    pgid_alive = _is_pgid_alive(pid)
+                    summary = (
+                        "Worker restarted while task was running; execution outcome is unknown. "
+                        "Do NOT blindly retry commands with side effects."
+                    )
+                    if pgid_alive:
+                        summary += (
+                            f" Process group pid={pid} still responds to signal 0 "
+                            "(may be orphaned process or reused PID)."
+                        )
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'interrupted',
+                            pid = NULL,
+                            summary = ?,
+                            updated_at = ?
+                        WHERE id = ? AND status = 'running';
+                        """,
+                        (summary, now, row["id"]),
+                    )
+                    recovered.append(
+                        {
+                            "task_id": row["id"],
+                            "cwd": row["cwd"],
+                            "workspace_key": row["workspace_key"],
+                            "pid": pid if _is_valid_pgid(pid) else None,
+                            "pgid_alive": pgid_alive,
+                            "summary": summary,
+                        }
+                    )
+                except Exception:
+                    # Ensure one corrupt row cannot crash-loop Worker startup.
+                    fallback_summary = (
+                        "Worker restarted while task was running; execution outcome is unknown "
+                        "(corrupt pid metadata ignored). Do NOT blindly retry commands with side effects."
+                    )
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'interrupted',
+                            pid = NULL,
+                            summary = ?,
+                            updated_at = ?
+                        WHERE id = ? AND status = 'running';
+                        """,
+                        (fallback_summary, now, row["id"]),
+                    )
+                    recovered.append(
+                        {
+                            "task_id": row["id"],
+                            "cwd": row["cwd"],
+                            "workspace_key": row["workspace_key"],
+                            "pid": None,
+                            "pgid_alive": False,
+                            "summary": fallback_summary,
+                        }
+                    )
             conn.execute("COMMIT;")
-            return count
+            return recovered
         except Exception:
             conn.execute("ROLLBACK;")
             raise
+
+
+def count_legacy_tasks(bus_dir: str | Path | None = None) -> dict[str, int]:
+    """Count total and pending legacy non-shell tasks in bus.db."""
+    with _db_conn(bus_dir) as conn:
+        total_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM tasks WHERE COALESCE(kind, '') != 'shell';"
+        ).fetchone()
+        pending_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'pending' AND COALESCE(kind, '') != 'shell';"
+        ).fetchone()
+        return {
+            "total": int(total_row["cnt"]) if total_row else 0,
+            "pending": int(pending_row["cnt"]) if pending_row else 0,
+        }
 
 
 def prune_tasks(
@@ -695,10 +1013,12 @@ def prune_tasks(
     dry_run: bool = False,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Prune old terminal tasks and their log files while preserving at least keep_min recent tasks."""
+    """Prune old terminal tasks and safely derived log files while keeping keep_min newest tasks."""
     safe_days = max(0, int(keep_days))
     safe_min = max(0, int(keep_min))
     cutoff = (datetime.now(timezone.utc) - timedelta(days=safe_days)).isoformat(timespec="milliseconds")
+    logs_dir = get_logs_dir(bus_dir)
+    placeholders = ",".join("?" for _ in TERMINAL_STATUSES)
 
     with _db_conn(bus_dir) as conn:
         try:
@@ -714,12 +1034,12 @@ def prune_tasks(
             keep_ids = {r["id"] for r in keep_rows}
 
             candidates = conn.execute(
-                """
+                f"""
                 SELECT id, log_path FROM tasks
-                WHERE status IN ('done', 'failed', 'cancelled')
+                WHERE status IN ({placeholders})
                   AND updated_at < ?;
                 """,
-                (cutoff,),
+                (*TERMINAL_STATUSES, cutoff),
             ).fetchall()
 
             to_delete = [r for r in candidates if r["id"] not in keep_ids]
@@ -728,8 +1048,17 @@ def prune_tasks(
             freed_bytes = 0
 
             for row in to_delete:
-                log_file = Path(row["log_path"])
-                if log_file.is_file():
+                if logs_dir.is_symlink():
+                    continue
+                log_file: Path | None = None
+                if validate_task_id(row["id"]):
+                    log_file = derive_log_path(row["id"], bus_dir)
+                elif row["log_path"]:
+                    candidate = Path(row["log_path"])
+                    if candidate.parent == logs_dir and not candidate.is_symlink():
+                        log_file = candidate
+
+                if log_file is not None and log_file.is_file() and not log_file.is_symlink():
                     try:
                         size = log_file.stat().st_size
                     except OSError:

@@ -1,5 +1,7 @@
 # Local runtime state & logs (never commit personal DB/logs)
 .agy_bus/
+.amp/
+.gemini-task/
 
 # Python virtual environment & caches
 .venv/

@@ -27,7 +27,6 @@ Options / 选项:
   --dir <path>                 Install directory (default: $HOME/.agy-bus, or env AGY_BUS_INSTALL_DIR)
   --no-service                 Skip installing/starting macOS LaunchAgent service
   --service                    Install and start macOS LaunchAgent service (enabled by default)
-  --allow-skip-permissions     Explicitly write AGY_ALLOW_SKIP_PERMISSIONS=1 into the service environment (already the Worker default; set 0 to disable)
   --uninstall, --uninstall-service
                                Stop and remove the macOS LaunchAgent service
   -h, --help                   Show this help message
@@ -122,7 +121,6 @@ copy_to_clipboard() {
 INSTALL_DIR="${AGY_BUS_INSTALL_DIR:-}"
 INSTALL_SERVICE=1
 UNINSTALL_SERVICE=0
-ALLOW_SKIP_PERMISSIONS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -150,10 +148,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-service)
       INSTALL_SERVICE=0
-      shift
-      ;;
-    --allow-skip-permissions)
-      ALLOW_SKIP_PERMISSIONS=1
       shift
       ;;
     --uninstall|--uninstall-service)
@@ -184,12 +178,6 @@ if [[ "$UNINSTALL_SERVICE" -eq 1 ]]; then
 fi
 
 UV_BIN="$(bootstrap_uv)"
-
-AGY_BIN="$(find_bin agy || true)"
-if [[ -z "$AGY_BIN" ]]; then
-  echo "⚠️  agy CLI not found in PATH. Install and sign in to agy before running tasks."
-  AGY_BIN="/opt/homebrew/bin/agy"
-fi
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 SCRIPT_DIR=""
@@ -234,35 +222,19 @@ echo "==> [$STEP_SYNC] Syncing dependencies and virtual environment with uv..."
 "$UV_BIN" --directory "$PROJECT_DIR" sync
 
 echo "==> [$STEP_TEST] Running offline test suite..."
-"$UV_BIN" --directory "$PROJECT_DIR" run --offline pytest -q
+"$PROJECT_DIR/.venv/bin/pytest" -q
 
-mkdir -p "$PROJECT_DIR/.agy_bus/logs"
+mkdir -p -m 700 "$PROJECT_DIR/.agy_bus" "$PROJECT_DIR/.agy_bus/logs"
 
 MCP_CMD="$PROJECT_DIR/.venv/bin/agy-bus-mcp"
-WORKER_CMD="$PROJECT_DIR/.venv/bin/agy-bus-worker"
 CLI_CMD="$PROJECT_DIR/.venv/bin/agy-bus"
 SERVICE_STATE="skipped"
 
-PLIST_TEMPLATE="$PROJECT_DIR/scripts/com.local.agy-bus.worker.plist.example"
-PLIST_LOCAL="$PROJECT_DIR/scripts/com.local.agy-bus.worker.plist"
-sed \
-  -e "s|__PROJECT_DIR__|$PROJECT_DIR|g" \
-  -e "s|__AGY_BIN__|$AGY_BIN|g" \
-  "$PLIST_TEMPLATE" > "$PLIST_LOCAL"
-
-if [[ "$ALLOW_SKIP_PERMISSIONS" -eq 1 ]]; then
-  awk '
-    /<key>AGY_NOTIFY<\/key>/ { print; getline; print; print "        <key>AGY_ALLOW_SKIP_PERMISSIONS</key>"; print "        <string>1</string>"; next }
-    { print }
-  ' "$PLIST_LOCAL" > "$PLIST_LOCAL.tmp" && mv "$PLIST_LOCAL.tmp" "$PLIST_LOCAL"
-fi
-
 if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
-  mkdir -p "$LAUNCH_AGENTS_DIR"
-  launchctl unload -w "$LAUNCH_PLIST" 2>/dev/null || true
-  cp "$PLIST_LOCAL" "$LAUNCH_PLIST"
-  launchctl load -w "$LAUNCH_PLIST"
+  "$CLI_CMD" install-service --dir "$PROJECT_DIR"
   SERVICE_STATE="active-macos"
+else
+  "$CLI_CMD" install-service --dir "$PROJECT_DIR" --no-load
 fi
 
 # Expose `agy-bus` in ~/.local/bin for direct CLI usage
@@ -275,28 +247,27 @@ COPIED_NOTE="$(copy_to_clipboard "$MCP_CMD")"
 echo ""
 case "$SERVICE_STATE" in
   active-macos)
-    echo "✅ agy-bus installed and macOS LaunchAgent Worker is running! (dir: ${PROJECT_DIR})"
+    echo "✅ agy-bus · Host Command MCP v2.0 installed and LaunchAgent Worker is running! (dir: ${PROJECT_DIR})"
     ;;
   *)
-    echo "✅ agy-bus installed (background service skipped; dir: ${PROJECT_DIR})"
+    echo "✅ agy-bus · Host Command MCP v2.0 installed (service load skipped; dir: ${PROJECT_DIR})"
     ;;
 esac
 echo "   CLI symlink: ${LOCAL_BIN}/agy-bus"
+echo "   No agy CLI required."
 
 cat <<EOF
 
 Step 2 — Add Local MCP in Gemini Desktop App (Task Mode → Connected Apps → Local MCP):
   - Name:                   agy-bus
-  - Description:            Local async task bus for agy CLI
   - Command:                ${MCP_CMD} ${COPIED_NOTE}
   - Allow full file access: Checked (or add ${PROJECT_DIR} to Connected Folders)
-
-Note: No separate Skill import is required — core orchestration rules are embedded in the MCP tool descriptions (and SERVER_INSTRUCTIONS).
-      (Optional playbook: ${PROJECT_DIR}/skills/agy-bus-orchestrator/SKILL.md)
+  - Description:            (printed above by install-service; also shown by \`agy-bus doctor\`)
 
 Diagnostics & Management:
   - Health check:           agy-bus doctor   (or ${CLI_CMD} doctor)
-  - Queue status:           agy-bus status
+  - Queue status:           agy-bus status [--cwd <dir>]
+  - Refresh host env:       agy-bus refresh-env
   - View logs:              agy-bus logs [task_id]
   - Restart / Update:       agy-bus restart  |  agy-bus update
   - Prune old logs:         agy-bus clean

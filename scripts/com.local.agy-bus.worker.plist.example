@@ -19,16 +19,18 @@
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>AGY_BUS_DIR</key>
         <string>__PROJECT_DIR__/.agy_bus</string>
-        <key>AGY_BIN</key>
-        <string>__AGY_BIN__</string>
         <key>AGY_POLL_INTERVAL</key>
-        <string>1.5</string>
+        <string>0.5</string>
         <key>AGY_MAX_WORKERS</key>
         <string>2</string>
         <key>AGY_TASK_TIMEOUT</key>
-        <string>1800</string>
+        <string>120</string>
+        <key>AGY_QUEUE_TTL</key>
+        <string>300</string>
         <key>AGY_NOTIFY</key>
         <string>1</string>
+        <key>AGY_NOTIFY_MIN_SECONDS</key>
+        <string>25</string>
     </dict>
 
     <key>RunAtLoad</key>

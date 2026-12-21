@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/backtomyfuture/agy-bus/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories.
+  - name: Workflow & Troubleshooting Guide
+    url: https://github.com/backtomyfuture/agy-bus/blob/main/docs/workflow.md
+    about: Check dual-mode setup, env refresh, reconnect recovery, and v0.3 → v2.0 migration notes.

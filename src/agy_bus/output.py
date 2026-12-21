@@ -1,26 +1,61 @@
-"""Shell summaries and bounded reads of the stream portion of a Worker log."""
+"""Bounded streaming log writer, generic error-anchor summaries, and safe log reader."""
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import os
 import re
 import stat
+import threading
+from collections import deque
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from agy_bus import db
 
+DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024
+MAX_LINE_PARSE_BYTES = 16 * 1024
+SUCCESS_SUMMARY_CHARS = 1500
+FAILURE_SUMMARY_CHARS = 3800
 SCAN_BYTES = 1024 * 1024
+
+HEAD_LINE_LIMIT = 20
+TAIL_LINE_LIMIT = 80
+LINE_CHAR_CAP = 400
+ANCHOR_BEFORE = 3
+ANCHOR_AFTER = 10
+MAX_RECENT_ANCHORS = 5
+MAX_WINDOWS_IN_SUMMARY = 3
+
 ANSI = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]")
-COUNT = re.compile(r"^(?:ℹ|#) (tests|pass|fail) ([0-9]+)$")
-ERROR = re.compile(r"\b(?:\w*Error|ERR_\w+|fatal|error|Exception)\b")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+HEADER_COMMAND_PREVIEW_CHARS = 4096
+ANCHOR_RE = re.compile(
+    r"(?:"
+    r"AssertionError"
+    r"|\b\w*Error:"
+    r"|\bException\b"
+    r"|\bFAIL\b"
+    r"|^\s*(?:✖|not ok)\s"
+    r"|^\s*\d+:\d+\s+error\b"
+    r"|Traceback \(most recent call last\)"
+    r"|\bpanic:"
+    r"|\berror\[E\d+\]"
+    r"|\bERR_[A-Z_]+"
+    r"|^\s*fatal:"
+    r"|^\s*error:"
+    r")"
+)
 FOOTER = re.compile(
     rb"\n--- RESULT ---\n"
     rb"finished_at: [^\n]+\n"
     rb"status: \w+\n"
     rb"exit_code: (?:-?\d+|None)\n"
     rb"(?:note: [^\n]+\n)?"
+    rb"(?:output_lines: \d+\n)?"
+    rb"(?:log_bytes: \d+\n)?"
+    rb"(?:log_capped: (?:true|false)\n)?"
     rb"(?:token_usage: [^\n]+\n)?"
     rb"(?:denied_actions: [^\n]+\n)?"
     rb"(?:\n--- GIT DIFF STAT ---\n[\s\S]*)?"
@@ -28,88 +63,554 @@ FOOTER = re.compile(
 )
 
 
-def _group_count_blocks(count_items: list[tuple[str, str]]) -> list[list[str]]:
-    """Group observed Node test / TAP count lines into separate rounds without summing."""
-    blocks: list[list[str]] = []
-    current: list[str] = []
-    seen_keys: set[str] = set()
-    for key, line in count_items:
-        if current and (key == "tests" or key in seen_keys):
-            blocks.append(current)
-            current = []
-            seen_keys = set()
-        current.append(line)
-        seen_keys.add(key)
-    if current:
-        blocks.append(current)
-    return blocks
+def _sanitize_header_value(value: str, limit: int | None = None) -> str:
+    cleaned = CONTROL_CHARS_RE.sub(" ", value.replace("\r", " ").replace("\n", " ").replace("\t", " "))
+    if limit is not None and len(cleaned) > limit:
+        return cleaned[: max(0, limit - 1)] + "…"
+    return cleaned
 
 
-def shell_summary(text: str, reason: str, max_chars: int) -> str:
-    """Quote evidence, never infer command success from nested test output."""
-    if max_chars <= 0:
-        return ""
-    prefix = reason + "\n" if reason else ""
-    if len(prefix) + len(text) <= max_chars:
-        return prefix + text
+def _sanitize_summary_text(text: str) -> str:
+    return CONTROL_CHARS_RE.sub("", ANSI.sub("", text))
 
-    count_items: list[tuple[str, str]] = []
-    failures: list[str] = []
-    error = ""
-    for raw in text.splitlines():
-        line = ANSI.sub("", raw).strip()
-        match = COUNT.fullmatch(line)
-        if match:
-            count_items.append((match.group(1), line))
-        elif line.startswith(("test at ", "not ok ", "✖ ")) and line != "✖ failing tests:":
-            failures.append(line[:140])
-        elif not error and ERROR.search(line):
-            error = line[:220]
 
-    if count_items:
-        blocks = _group_count_blocks(count_items)
-        if len(blocks) == 1:
-            counts_text = "\n".join(blocks[0])
-        else:
-            counts_text = "\n".join(
-                f"[block {idx}] " + " | ".join(block)
-                for idx, block in enumerate(blocks[:6], start=1)
+def _cap_line(text: str, limit: int = LINE_CHAR_CAP) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)] + "…"
+
+
+def _format_window(win: dict[str, Any]) -> str:
+    header = f"[lines {win['start_line']}-{win['end_line']}]"
+    body = [line for _, line in win["lines"]]
+    return "\n".join([header, *body])
+
+
+class BoundedLogWriter:
+    """Thread-safe streaming writer enforcing a disk cap while maintaining bounded evidence buffers."""
+
+    def __init__(
+        self,
+        task_id: str,
+        log_path: Path,
+        cwd: str,
+        workspace_key: str,
+        command: str,
+        max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    ) -> None:
+        self.task_id = task_id
+        self.log_path = log_path
+        self.max_log_bytes = max(0, int(max_log_bytes))
+        self.log_bytes = 0
+        self.log_capped = False
+        self.log_failed = False
+        self.output_lines = 0
+        self._disk_lines = 0
+        self._disk_partial = False
+        self._lock = threading.Lock()
+        self._closed = False
+        self._fh: BinaryIO | None = None
+
+        self._pending_line = bytearray()
+        self._pending_has_data = False
+        self._pending_overflow = False
+
+        self._full_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._full_chunks: list[str] = []
+        self._full_chars = 0
+        self._full_overflow = False
+
+        self._head_lines: list[tuple[int, str]] = []
+        self._tail_lines: deque[tuple[int, str]] = deque(maxlen=TAIL_LINE_LIMIT)
+        self._prev_lines: deque[tuple[int, str]] = deque(maxlen=ANCHOR_BEFORE)
+        self._first_anchor: dict[str, Any] | None = None
+        self._recent_anchors: deque[dict[str, Any]] = deque(maxlen=MAX_RECENT_ANCHORS)
+
+        self._open_and_write_header(cwd=cwd, workspace_key=workspace_key, command=command)
+
+    def _open_and_write_header(self, cwd: str, workspace_key: str, command: str) -> None:
+        fd: int | None = None
+        try:
+            parent = self.log_path.parent
+            if parent.is_symlink():
+                self.log_failed = True
+                return
+            parent.mkdir(parents=True, exist_ok=True)
+            if parent.is_symlink():
+                self.log_failed = True
+                return
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+            fd = os.open(
+                str(self.log_path),
+                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600,
             )
-        prefix += "Test counts in output:\n" + counts_text[:400] + "\n"
-        locations = [item for item in failures if item.startswith("test at ")]
-        cases = [item for item in failures if not item.startswith("test at ")]
-        for item in locations[:1] + cases[:2]:
-            prefix += item + "\n"
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                fd = None
+                self.log_failed = True
+                return
+            os.ftruncate(fd, 0)
+            self._fh = os.fdopen(fd, "wb")
+            fd = None
+            safe_tid = _sanitize_header_value(self.task_id)
+            safe_cwd = _sanitize_header_value(cwd)
+            safe_ws = _sanitize_header_value(workspace_key)
+            safe_cmd = _sanitize_header_value(command, limit=HEADER_COMMAND_PREVIEW_CHARS)
+            header = "\n".join(
+                [
+                    f"=== agy-bus task: {safe_tid} ===",
+                    f"started_at: {db.utc_now_iso()}",
+                    f"cwd: {safe_cwd}",
+                    f"workspace_key: {safe_ws}",
+                    f"command: {safe_cmd}",
+                    "",
+                    "--- STREAM OUTPUT ---",
+                    "",
+                ]
+            ).encode("utf-8", errors="replace")
+            self._fh.write(header)
+            self._fh.flush()
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.log_failed = True
+            self._close_fh_locked()
 
-    marker = "\n...[truncated; use read_task_output]\n"
-    if len(prefix) + len(marker) >= max_chars:
-        budget = max(0, max_chars - len(marker.rstrip("\n")))
-        return (prefix[:budget].rstrip() + marker.rstrip("\n"))[:max_chars]
+    def _close_fh_locked(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                self.log_failed = True
+            finally:
+                self._fh = None
 
-    room = max_chars - len(prefix) - len(marker)
-    head = room * 2 // 5
-    tail = room - head
-    head_part = text[:head] if head > 0 else ""
-    tail_part = text[-tail:] if tail > 0 else ""
+    def _record_disk_lines_locked(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        newlines = chunk.count(b"\n")
+        if newlines:
+            self._disk_lines += newlines
+            self._disk_partial = not chunk.endswith(b"\n")
+        else:
+            self._disk_partial = True
 
-    if (
-        error
-        and error not in prefix
-        and error not in head_part
-        and error not in tail_part
-        and len(error) + 1 < room
-    ):
-        prefix += error + "\n"
-        room = max_chars - len(prefix) - len(marker)
-        head = room * 2 // 5
-        tail = room - head
-        head_part = text[:head] if head > 0 else ""
-        tail_part = text[-tail:] if tail > 0 else ""
+    def _feed_verbatim_locked(self, data: bytes) -> None:
+        if self._full_overflow:
+            return
+        if self.log_capped:
+            self._full_overflow = True
+            self._full_chunks.clear()
+            return
+        decoded = self._full_decoder.decode(data, final=False)
+        if not decoded:
+            return
+        if self._full_chars + len(decoded) > FAILURE_SUMMARY_CHARS:
+            self._full_overflow = True
+            self._full_chunks.clear()
+            return
+        self._full_chunks.append(decoded)
+        self._full_chars += len(decoded)
 
-    return (prefix + head_part + marker + tail_part)[:max_chars]
+    def _flush_verbatim_decoder_locked(self) -> None:
+        if self._full_overflow:
+            return
+        tail = self._full_decoder.decode(b"", final=True)
+        if not tail:
+            return
+        if self._full_chars + len(tail) > FAILURE_SUMMARY_CHARS:
+            self._full_overflow = True
+            self._full_chunks.clear()
+            return
+        self._full_chunks.append(tail)
+        self._full_chars += len(tail)
+
+    def _feed_analysis_bytes_locked(self, data: bytes) -> None:
+        start = 0
+        total = len(data)
+        while start < total:
+            nl_idx = data.find(b"\n", start)
+            if nl_idx < 0:
+                piece = data[start:]
+                if piece:
+                    self._pending_has_data = True
+                    if not self._pending_overflow:
+                        room = MAX_LINE_PARSE_BYTES - len(self._pending_line)
+                        if room > 0:
+                            self._pending_line.extend(piece[:room])
+                        if len(piece) > room:
+                            self._pending_overflow = True
+                break
+
+            piece = data[start:nl_idx]
+            if piece and not self._pending_overflow:
+                room = MAX_LINE_PARSE_BYTES - len(self._pending_line)
+                if room > 0:
+                    self._pending_line.extend(piece[:room])
+                if len(piece) > room:
+                    self._pending_overflow = True
+            self._finish_line_locked(bytes(self._pending_line), truncated_line=self._pending_overflow)
+            self._pending_line.clear()
+            self._pending_has_data = False
+            self._pending_overflow = False
+            start = nl_idx + 1
+
+    def _finish_line_locked(self, raw_line: bytes, truncated_line: bool = False) -> None:
+        self.output_lines += 1
+        lineno = self.output_lines
+        decoded = raw_line.decode("utf-8", "replace")
+        if decoded.endswith("\r"):
+            decoded = decoded[:-1]
+        clean_for_display = _sanitize_summary_text(decoded)
+        display = _cap_line(clean_for_display + ("…" if truncated_line and len(clean_for_display) < LINE_CHAR_CAP else ""))
+
+        if len(self._head_lines) < HEAD_LINE_LIMIT:
+            self._head_lines.append((lineno, display))
+        self._tail_lines.append((lineno, display))
+
+        # Feed open trailing context for preserved windows.
+        seen_ids: set[int] = set()
+        if self._first_anchor is not None:
+            seen_ids.add(id(self._first_anchor))
+            if lineno <= self._first_anchor["target_end"] and lineno > self._first_anchor["end_line"]:
+                self._first_anchor["lines"].append((lineno, display))
+                self._first_anchor["end_line"] = lineno
+        for win in self._recent_anchors:
+            if id(win) in seen_ids:
+                continue
+            if lineno <= win["target_end"] and lineno > win["end_line"]:
+                win["lines"].append((lineno, display))
+                win["end_line"] = lineno
+
+        clean_for_match = ANSI.sub("", decoded)
+        if ANCHOR_RE.search(clean_for_match):
+            last_target = self._recent_anchors[-1]["target_end"] if self._recent_anchors else 0
+            if lineno > last_target:
+                context_before = list(self._prev_lines)
+                start_line = context_before[0][0] if context_before else lineno
+                win: dict[str, Any] = {
+                    "anchor_line": lineno,
+                    "start_line": start_line,
+                    "end_line": lineno,
+                    "target_end": lineno + ANCHOR_AFTER,
+                    "lines": [*context_before, (lineno, display)],
+                }
+                if self._first_anchor is None:
+                    self._first_anchor = win
+                self._recent_anchors.append(win)
+
+        self._prev_lines.append((lineno, display))
+
+    def write_bytes(self, data: bytes) -> None:
+        """Persist body bytes up to max_log_bytes and feed bounded in-memory line analyzers."""
+        if not data:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            if self._fh is not None and not self.log_failed and not self.log_capped:
+                remaining = self.max_log_bytes - self.log_bytes
+                if remaining <= 0:
+                    self.log_capped = True
+                else:
+                    chunk = data[:remaining]
+                    try:
+                        self._fh.write(chunk)
+                        self._fh.flush()
+                        self.log_bytes += len(chunk)
+                        self._record_disk_lines_locked(chunk)
+                    except OSError:
+                        self.log_failed = True
+                    if len(chunk) < len(data):
+                        self.log_capped = True
+
+            self._feed_verbatim_locked(data)
+            self._feed_analysis_bytes_locked(data)
+
+    def persisted_lines(self) -> int:
+        with self._lock:
+            return self._disk_lines + (1 if self._disk_partial else 0)
+
+    def finalize(
+        self,
+        status: str,
+        exit_code: int | None,
+        note: str | None = None,
+        extra_footer_lines: list[str] | None = None,
+    ) -> None:
+        """Flush unterminated trailing line, append RESULT footer, and close log file."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._flush_verbatim_decoder_locked()
+            if self._pending_has_data:
+                self._finish_line_locked(bytes(self._pending_line), truncated_line=self._pending_overflow)
+                self._pending_line.clear()
+                self._pending_has_data = False
+                self._pending_overflow = False
+
+            if self._fh is not None and not self.log_failed:
+                footer_lines = [
+                    "",
+                    "--- RESULT ---",
+                    f"finished_at: {db.utc_now_iso()}",
+                    f"status: {status}",
+                    f"exit_code: {exit_code}",
+                ]
+                if note:
+                    safe_note = note.replace("\r", " ").replace("\n", " ")
+                    footer_lines.append(f"note: {safe_note}")
+                footer_lines.append(f"output_lines: {self.output_lines}")
+                footer_lines.append(f"log_bytes: {self.log_bytes}")
+                footer_lines.append(f"log_capped: {'true' if self.log_capped else 'false'}")
+                if extra_footer_lines:
+                    footer_lines.extend(extra_footer_lines)
+                footer_lines.append("")
+                try:
+                    self._fh.write("\n".join(footer_lines).encode("utf-8", errors="replace"))
+                    self._fh.flush()
+                except OSError:
+                    self.log_failed = True
+            self._close_fh_locked()
+
+    def _select_windows_locked(self) -> list[dict[str, Any]]:
+        candidates: list[dict[str, Any]] = []
+        seen_starts: set[int] = set()
+        ordered: list[dict[str, Any]] = []
+        if self._first_anchor is not None:
+            ordered.append(self._first_anchor)
+        ordered.extend(self._recent_anchors)
+        for win in ordered:
+            start = win["start_line"]
+            if start in seen_starts:
+                continue
+            seen_starts.add(start)
+            candidates.append(win)
+        if len(candidates) <= MAX_WINDOWS_IN_SUMMARY:
+            return candidates
+        # Preserve first anchor for root cause plus the latest distinct anchors.
+        return [candidates[0], *candidates[-(MAX_WINDOWS_IN_SUMMARY - 1) :]]
+
+    def _head_tail_text(self, room: int) -> tuple[str, str]:
+        if room <= 0:
+            return "", ""
+        head_budget = int(room * 0.3)
+        tail_budget = room - head_budget
+
+        head_parts: list[str] = []
+        used_head = 0
+        for _, line in self._head_lines:
+            piece = line + "\n"
+            if head_parts and used_head + len(piece) > head_budget:
+                break
+            if not head_parts and len(piece) > head_budget:
+                head_parts.append(line[:head_budget])
+                used_head = len(head_parts[0])
+                break
+            head_parts.append(piece)
+            used_head += len(piece)
+
+        tail_rev: list[str] = []
+        used_tail = 0
+        for _, line in reversed(self._tail_lines):
+            piece = line + "\n"
+            if tail_rev and used_tail + len(piece) > tail_budget:
+                break
+            if not tail_rev and len(piece) > tail_budget:
+                tail_rev.append(line[-tail_budget:])
+                used_tail = len(tail_rev[0])
+                break
+            tail_rev.append(piece)
+            used_tail += len(piece)
+        tail_parts = list(reversed(tail_rev))
+        return "".join(head_parts).rstrip("\n"), "".join(tail_parts).rstrip("\n")
+
+    def build_summary(
+        self,
+        status: str,
+        exit_code: int | None,
+        reason: str = "",
+    ) -> tuple[str, bool, dict[str, Any] | None]:
+        """Build a bounded character-budgeted summary with optional structured evidence."""
+        del exit_code  # Reason already carries exit details when relevant.
+        budget = SUCCESS_SUMMARY_CHARS if status == "done" else FAILURE_SUMMARY_CHARS
+        with self._lock:
+            log_warn = "Log unavailable or incomplete.\n" if self.log_failed else ""
+            cap_warn = (
+                f"[log capped at {self.log_bytes} bytes; {self._disk_lines + (1 if self._disk_partial else 0)} readable lines on disk]\n"
+                if self.log_capped
+                else ""
+            )
+            prefix = log_warn + cap_warn + (f"{reason}\n" if reason else "")
+            readable_lines = self._disk_lines + (1 if self._disk_partial else 0)
+            can_read_back = not self.log_failed and readable_lines > 0
+
+            if not self.log_capped and not self._full_overflow:
+                verbatim = _sanitize_summary_text("".join(self._full_chunks))
+                if not verbatim and not prefix:
+                    return "(no output)", False, None
+                if not verbatim:
+                    return prefix.rstrip("\n")[:budget], False, None
+                combined = prefix + verbatim
+                if len(combined) <= budget:
+                    return combined, False, None
+
+            marker = (
+                "\n...[truncated; use read_task_output]\n"
+                if can_read_back
+                else "\n...[truncated]\n"
+            )
+            if len(prefix) + len(marker) >= budget:
+                trimmed_marker = marker.strip("\n")
+                head_room = max(0, budget - len(trimmed_marker))
+                text = (prefix[:head_room].rstrip() + trimmed_marker)[:budget]
+                return text, True, None
+
+            room = budget - len(prefix) - len(marker)
+
+            if status == "done":
+                head_text, tail_text = self._head_tail_text(room)
+                summary = (prefix + head_text + marker + tail_text)[:budget]
+                evidence = (
+                    {
+                        "next_read": {
+                            "task_id": self.task_id,
+                            "start_line": max(1, readable_lines - 60),
+                            "end_line": readable_lines,
+                        }
+                    }
+                    if can_read_back
+                    else None
+                )
+                return summary, True, evidence
+
+            windows = self._select_windows_locked()
+            if not windows:
+                head_text, tail_text = self._head_tail_text(room)
+                summary = (prefix + head_text + marker + tail_text)[:budget]
+                evidence = (
+                    {
+                        "next_read": {
+                            "task_id": self.task_id,
+                            "start_line": max(1, readable_lines - 60),
+                            "end_line": readable_lines,
+                        }
+                    }
+                    if can_read_back
+                    else None
+                )
+                return summary, True, evidence
+
+            # Reserve space for trailing tail lines if they do not overlap the last anchor window.
+            last_win_end = max(w["end_line"] for w in windows)
+            extra_tail_lines = [(ln, txt) for ln, txt in self._tail_lines if ln > last_win_end][-12:]
+            tail_block = ""
+            if extra_tail_lines:
+                tail_budget = min(700, room // 4)
+                chosen: list[str] = []
+                used = 0
+                for _, txt in reversed(extra_tail_lines):
+                    cost = len(txt) + 1
+                    if chosen and used + cost > tail_budget:
+                        break
+                    if not chosen and cost > tail_budget:
+                        chosen.append(txt[-tail_budget:])
+                        break
+                    chosen.append(txt)
+                    used += cost
+                tail_block = "\n".join(reversed(chosen))
+
+            tail_cost = len(tail_block) + (1 if tail_block else 0)
+            windows_budget = max(0, room - tail_cost)
+            rendered_windows: list[str] = []
+            used_windows = 0
+            selected_meta: list[dict[str, int]] = []
+            for win in windows:
+                block = _format_window(win)
+                sep = 2 if rendered_windows else 0
+                if used_windows + sep + len(block) <= windows_budget:
+                    rendered_windows.append(block)
+                    used_windows += sep + len(block)
+                    selected_meta.append(
+                        {
+                            "start_line": win["start_line"],
+                            "end_line": win["end_line"],
+                            "anchor_line": win["anchor_line"],
+                        }
+                    )
+                elif not rendered_windows:
+                    clipped = block[: max(0, windows_budget)].rstrip("\n")
+                    if clipped:
+                        rendered_windows.append(clipped)
+                        selected_meta.append(
+                            {
+                                "start_line": win["start_line"],
+                                "end_line": win["end_line"],
+                                "anchor_line": win["anchor_line"],
+                            }
+                        )
+                    break
+
+            body_parts: list[str] = []
+            if rendered_windows:
+                body_parts.append("\n\n".join(rendered_windows))
+            if tail_block:
+                body_parts.append(tail_block)
+            summary = (prefix + marker.join([body_parts[0], body_parts[1]]) if len(body_parts) == 2 else prefix + (body_parts[0] if body_parts else "") + marker)
+            summary = summary[:budget]
+
+            evidence = None
+            if can_read_back and selected_meta:
+                in_disk_meta = [m for m in selected_meta if m["start_line"] <= readable_lines]
+                if in_disk_meta:
+                    clamped_meta = [
+                        {
+                            "start_line": m["start_line"],
+                            "end_line": min(m["end_line"], readable_lines),
+                            "anchor_line": min(m["anchor_line"], readable_lines),
+                        }
+                        for m in in_disk_meta
+                    ]
+                    primary = clamped_meta[0]
+                    next_start = max(1, primary["start_line"] - 10)
+                    next_end = max(next_start, min(primary["end_line"] + 40, readable_lines))
+                    evidence = {
+                        "windows": clamped_meta,
+                        "next_read": {
+                            "task_id": self.task_id,
+                            "start_line": next_start,
+                            "end_line": next_end,
+                        },
+                    }
+                else:
+                    evidence = {
+                        "next_read": {
+                            "task_id": self.task_id,
+                            "start_line": max(1, readable_lines - 60),
+                            "end_line": readable_lines,
+                        },
+                    }
+            elif can_read_back:
+                evidence = {
+                    "next_read": {
+                        "task_id": self.task_id,
+                        "start_line": max(1, readable_lines - 60),
+                        "end_line": readable_lines,
+                    }
+                }
+            return summary, True, evidence
 
 
-def _bounds(fh: BinaryIO, task_id: str, size: int, live: bool) -> tuple[int, int]:
+def _bounds(fh: BinaryIO, task_id: str, size: int, live: bool) -> tuple[int, int, bool]:
     if fh.readline(256) != f"=== agy-bus task: {task_id} ===\n".encode():
         raise ValueError
     for _ in range(6):
@@ -126,24 +627,24 @@ def _bounds(fh: BinaryIO, task_id: str, size: int, live: bool) -> tuple[int, int
     if not live:
         marker = tail.rfind(b"\n--- RESULT ---\n")
         if marker >= 0 and FOOTER.match(tail, marker):
-            return start, base + marker
-        return start, size
-    # While live, never publish a trailing partial line that might change under a cursor.
+            return start, base + marker, False
+        return start, size, False
     while b"\n" not in tail and base > start:
         previous = max(start, base - 65536)
         fh.seek(previous)
         tail = fh.read(base - previous)
         base = previous
-    size = base + tail.rfind(b"\n") + 1
-    return start, size
+    nl_pos = tail.rfind(b"\n")
+    if nl_pos < 0:
+        # Live task has output bytes but no newline yet; surface partial bytes safely.
+        return start, size, size > start
+    return start, base + nl_pos + 1, False
 
 
 def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
-    """Drop an incomplete trailing UTF-8 sequence at a fixed-size chunk boundary."""
     n = len(data)
     if n == 0:
         return data
-    # Walk back up to 3 bytes looking for a leading byte of a multi-byte sequence.
     for back in range(1, min(4, n) + 1):
         b = data[n - back]
         if b < 0x80:
@@ -160,27 +661,22 @@ def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
 
 
 def _decode_chunk(raw: bytes, complete: bool) -> tuple[str, int]:
-    """Decode raw bytes cleanly, returning (text, consumed_raw_bytes)."""
     usable = raw if complete else _trim_incomplete_utf8_tail(raw)
     if not usable and raw:
-        # Degenerate invalid leading bytes at chunk boundary; replace them so progress continues.
         usable = raw
     return usable.decode("utf-8", "replace"), len(usable)
 
 
 def _byte_offset_for_chars(raw: bytes, char_count: int) -> int:
-    """Map a decoded character prefix back to a safe byte offset within raw."""
     if char_count <= 0:
         return 0
     decoded = raw.decode("utf-8", "replace")
     if char_count >= len(decoded):
         return len(raw)
-    # Fast path: valid UTF-8 preserves exact byte length.
     try:
         raw.decode("utf-8")
         return len(decoded[:char_count].encode("utf-8"))
     except UnicodeDecodeError:
-        # Fallback for malformed bytes: walk byte-by-byte using replace semantics.
         consumed_chars = 0
         idx = 0
         total = len(raw)
@@ -209,25 +705,29 @@ def _byte_offset_for_chars(raw: bytes, char_count: int) -> int:
         return idx
 
 
+def _open_log(path: str, flags: int) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
 def read_output(
     task_id: str,
-    start_line: int,
-    end_line: int,
-    search: str,
-    context_lines: int,
-    max_chars: int,
-    cursor: str,
+    start_line: int = 0,
+    end_line: int = 0,
+    search: str = "",
+    context_lines: int = 3,
+    max_chars: int = 4000,
+    cursor: str = "",
 ) -> dict[str, Any]:
+    """Read bounded slices of a task's persisted stream output without spawning a shell."""
     if (
-        not isinstance(task_id, str)
-        or not task_id.strip()
+        not db.validate_task_id(task_id)
         or isinstance(start_line, bool)
         or isinstance(end_line, bool)
         or isinstance(context_lines, bool)
         or isinstance(max_chars, bool)
-        or start_line < 1
+        or start_line < 0
         or end_line < 0
-        or (end_line and end_line < start_line)
+        or (start_line > 0 and end_line and end_line < start_line)
         or not isinstance(search, str)
         or len(search) > 256
         or "\n" in search
@@ -243,22 +743,80 @@ def read_output(
         return {"error": "task_not_found"}
 
     live = task["status"] in ("pending", "running")
-    log_path_raw = task.get("log_path")
-    if not log_path_raw:
-        return {"error": "log_unavailable"}
+    effective_start = start_line
+    effective_end = end_line
+    view_mode = "search" if search else "range"
+
+    if start_line == 0:
+        if not live and not search and task["status"] in ("failed", "timed_out", "cancelled"):
+            nr = (task.get("evidence") or {}).get("next_read")
+            if isinstance(nr, dict) and isinstance(nr.get("start_line"), int) and nr["start_line"] >= 1:
+                effective_start = nr["start_line"]
+                if effective_end == 0 and isinstance(nr.get("end_line"), int) and nr["end_line"] >= effective_start:
+                    effective_end = nr["end_line"]
+                view_mode = "evidence_window"
+            else:
+                effective_start = 1
+        else:
+            effective_start = 1
+
+    if effective_end and effective_end < effective_start:
+        return {"error": "invalid_parameters"}
 
     logs = db.get_logs_dir()
-    path = Path(log_path_raw)
-    if path.parent != logs or path.name != f"{task_id}.log" or logs.is_symlink():
+    if logs.is_symlink():
         return {"error": "log_unavailable"}
+    try:
+        path = db.derive_log_path(task_id)
+    except ValueError:
+        return {"error": "invalid_parameters"}
 
     try:
         with open(path, "rb", opener=_open_log) as fh:
             info = os.fstat(fh.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return {"error": "log_unavailable"}
-            start, end = _bounds(fh, task_id, info.st_size, live)
-            query = (task_id, info.st_dev, info.st_ino, start_line, end_line, search, context_lines)
+            start, end, is_partial = _bounds(fh, task_id, info.st_size, live)
+            if is_partial:
+                if search and effective_start > 1:
+                    return {
+                        "task_id": task_id,
+                        "status": task["status"],
+                        "live": live,
+                        "view_mode": view_mode,
+                        "start_line": effective_start,
+                        "partial": True,
+                        "content": "",
+                        "has_more": False,
+                    }
+                fh.seek(start)
+                raw = fh.read(min(end - start, max(65536, max_chars * 4)))
+                text, _ = _decode_chunk(raw, complete=False)
+                if search and search not in text:
+                    content = ""
+                else:
+                    label = "1:0 "
+                    chunk = text[: max(0, max_chars - len(label))]
+                    content = (label + chunk) if chunk else ""
+                return {
+                    "task_id": task_id,
+                    "status": task["status"],
+                    "live": live,
+                    "view_mode": view_mode,
+                    "start_line": 1,
+                    "partial": True,
+                    "content": content,
+                    "has_more": False,
+                }
+            query = (
+                task_id,
+                info.st_dev,
+                info.st_ino,
+                effective_start,
+                effective_end,
+                search,
+                context_lines,
+            )
             fingerprint = hashlib.sha256(repr(query).encode()).hexdigest()[:24]
             pos, line, col, through = start, 1, 0, 0
             if cursor:
@@ -279,12 +837,18 @@ def read_output(
                 except ValueError:
                     return {"error": "invalid_cursor"}
 
-            result: dict[str, Any] = {"task_id": task_id, "status": task["status"], "live": live}
+            result: dict[str, Any] = {
+                "task_id": task_id,
+                "status": task["status"],
+                "live": live,
+                "view_mode": view_mode,
+                "start_line": effective_start,
+            }
             pieces: list[str] = []
             stop = min(pos + SCAN_BYTES, end)
             search_bytes = search.encode("utf-8") if search else b""
 
-            while pos < stop and (not end_line or line <= end_line):
+            while pos < stop and (not effective_end or line <= effective_end):
                 fh.seek(pos)
                 raw = fh.readline(min(65536, end - pos))
                 if not raw:
@@ -294,7 +858,7 @@ def read_output(
                 usable_raw = raw[:used_bytes]
                 omitted_note = ""
 
-                if line >= start_line and search:
+                if line >= effective_start and search:
                     if search in text:
                         through = line + context_lines
                         skip = max(0, text.index(search) - 80)
@@ -306,9 +870,8 @@ def read_output(
                             text = text[skip:]
                             usable_raw = usable_raw[skip_bytes:]
                     elif line > through and complete:
-                        # Look ahead only for pre-match context, never beyond the snapshot.
                         for offset in range(1, context_lines + 1):
-                            if end_line and line + offset > end_line:
+                            if effective_end and line + offset > effective_end:
                                 break
                             ahead = fh.readline(min(65536, end - fh.tell()))
                             if not ahead:
@@ -319,7 +882,7 @@ def read_output(
                             if not ahead.endswith(b"\n"):
                                 break
 
-                if line >= start_line and (not search or line <= through):
+                if line >= effective_start and (not search or line <= through):
                     label = f"{line}:{col} {omitted_note}"
                     room = max_chars - len(label)
                     if room < 1:
@@ -333,7 +896,6 @@ def read_output(
                         col += len(chunk)
                         break
                 elif search and not complete:
-                    # Keep enough overlap to find a literal split across 64KB chunk boundaries.
                     overlap = len(search) - 1
                     if len(text) > overlap:
                         keep_chars = len(text) - overlap
@@ -349,7 +911,7 @@ def read_output(
                     pos += max(1, used_bytes)
                     col += len(text)
 
-            more = pos < end and (not end_line or line <= end_line)
+            more = pos < end and (not effective_end or line <= effective_end)
             if more:
                 result["next_cursor"] = f"{fingerprint}:{end}:{pos}:{line}:{col}:{through}"
             return {**result, "content": "".join(pieces), "has_more": more}
@@ -357,7 +919,3 @@ def read_output(
         return {"error": "log_not_ready" if live else "log_unavailable"}
     except (OSError, ValueError):
         return {"error": "log_unavailable"}
-
-
-def _open_log(path: str, flags: int) -> int:
-    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
