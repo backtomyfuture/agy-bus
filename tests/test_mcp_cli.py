@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -348,3 +349,120 @@ def test_worker_configure_logging_sets_worker_prefix_after_mcp_import() -> None:
     )
     assert "[agy-bus-worker]" in proc.stdout
     assert "[agy-bus-mcp]" not in proc.stdout
+
+
+def _setup_isolated_installer_project(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    """Create a self-contained project copy with stubbed uv & real venv for testing install.sh."""
+    repo_root = Path(__file__).resolve().parents[1]
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text((repo_root / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    (proj / "install.sh").write_text((repo_root / "install.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    (proj / "install.sh").chmod(0o755)
+    (proj / "tests").mkdir()
+    (proj / "tests" / "test_smoke.py").write_text("def test_agy_bus_smoke():\n    assert True\n", encoding="utf-8")
+
+    # Symlink the active virtualenv without resolving through bin/python so entry scripts stay intact.
+    venv_dir = Path(sys.executable).parent.parent
+    (proj / ".venv").symlink_to(venv_dir)
+
+    fake_home = tmp_path / "home"
+    stub_bin = fake_home / ".local" / "bin"
+    stub_bin.mkdir(parents=True)
+    uv_stub = stub_bin / "uv"
+    uv_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    uv_stub.chmod(0o755)
+
+    env_vars = dict(os.environ)
+    env_vars["HOME"] = str(fake_home)
+    env_vars["AGY_SKIP_CLIPBOARD"] = "1"
+    return proj, fake_home, env_vars
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="install.sh targets macOS")
+def test_install_sh_from_empty_and_foreign_project_dirs(tmp_path: Path) -> None:
+    """T01 & T02: install.sh --test runs only agy-bus tests regardless of caller cwd."""
+    proj, fake_home, env_vars = _setup_isolated_installer_project(tmp_path)
+
+    # T01: Empty directory — default self-check and --test must both succeed.
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    res_default = subprocess.run(
+        ["bash", str(proj / "install.sh"), "--no-service"],
+        cwd=str(empty_dir),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_default.returncode == 0, res_default.stderr + res_default.stdout
+    assert "Self-check OK:" in res_default.stdout
+
+    res_empty_test = subprocess.run(
+        ["bash", str(proj / "install.sh"), "--no-service", "--test"],
+        cwd=str(empty_dir),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_empty_test.returncode == 0, res_empty_test.stderr + res_empty_test.stdout
+    assert "1 passed" in res_empty_test.stdout
+
+    # T02: Foreign Python project with poison conftest & failing test must never be collected.
+    foreign = tmp_path / "foreign_repo"
+    foreign.mkdir()
+    poison_marker = foreign / "POISON_EXECUTED"
+    (foreign / "conftest.py").write_text(
+        f"from pathlib import Path\nPath({str(poison_marker)!r}).write_text('pwned')\n",
+        encoding="utf-8",
+    )
+    (foreign / "test_foreign.py").write_text("def test_boom():\n    assert False\n", encoding="utf-8")
+
+    res_foreign = subprocess.run(
+        ["bash", str(proj / "install.sh"), "--no-service", "--test"],
+        cwd=str(foreign),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_foreign.returncode == 0, res_foreign.stderr + res_foreign.stdout
+    assert "1 passed" in res_foreign.stdout
+    assert not poison_marker.exists()
+    assert (fake_home / ".local" / "bin" / "agy-bus").is_symlink()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="install.sh targets macOS")
+def test_install_sh_no_service_never_writes_or_modifies_plist(tmp_path: Path) -> None:
+    """T03: --no-service must neither create a LaunchAgent plist nor alter an existing custom one."""
+    proj, fake_home, env_vars = _setup_isolated_installer_project(tmp_path)
+    plist_path = fake_home / "Library" / "LaunchAgents" / "com.local.agy-bus.worker.plist"
+
+    # Case 1: No pre-existing plist — must remain absent.
+    res1 = subprocess.run(
+        ["bash", str(proj / "install.sh"), "--no-service"],
+        cwd=str(tmp_path),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res1.returncode == 0, res1.stderr + res1.stdout
+    assert not plist_path.exists()
+
+    # Case 2: Existing custom plist — must remain byte-for-byte identical.
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    custom_bytes = b"<!-- custom user LaunchAgent plist -->\n<plist><dict/></plist>\n"
+    plist_path.write_bytes(custom_bytes)
+
+    res2 = subprocess.run(
+        ["bash", str(proj / "install.sh"), "--no-service"],
+        cwd=str(tmp_path),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res2.returncode == 0, res2.stderr + res2.stdout
+    assert plist_path.read_bytes() == custom_bytes

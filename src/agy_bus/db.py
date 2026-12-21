@@ -195,6 +195,7 @@ def _db_conn(bus_dir: str | Path | None = None) -> Iterator[sqlite3.Connection]:
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Incrementally add missing legacy v0.3 and new v2.0 columns to existing bus.db files."""
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
+    is_v03_upgrade = "queue_expires_at" not in existing
     migrations = (
         # Preserved legacy v0.3 columns so historical rows remain readable
         ("model", "TEXT"),
@@ -231,6 +232,29 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     for col, col_type in migrations:
         if col not in existing:
             conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type};")
+
+    if is_v03_upgrade:
+        # Cancel leftover v0.3 pending shell tasks (which had no queue_expires_at)
+        # so stale pre-upgrade commands never silently execute after upgrading to v2.0.
+        now = utc_now_iso()
+        conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'cancelled',
+                exit_code = -15,
+                pid = NULL,
+                summary = ?,
+                updated_at = ?
+            WHERE status = 'pending'
+              AND kind = 'shell'
+              AND queue_expires_at IS NULL;
+            """,
+            (
+                "Cancelled legacy v0.3 pending shell task during v2.0 upgrade; "
+                "re-submit manually if still needed.",
+                now,
+            ),
+        )
 
 
 def init_db(bus_dir: str | Path | None = None) -> Path:

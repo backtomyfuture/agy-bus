@@ -225,6 +225,93 @@ def test_v03_db_migration_preserves_history_and_rejects_pending_legacy(tmp_path:
     assert claimed is not None and claimed["id"] == new_task["task_id"]
 
 
+def test_v03_pending_shell_task_cancelled_on_upgrade_and_never_executed(tmp_path: Path) -> None:
+    """T08: Hours-old v0.3 pending shell task (no queue_expires_at) must not silently run after upgrade."""
+    bus_dir = tmp_path / "bus"
+    bus_dir.mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    marker = tmp_path / "SHOULD_NOT_EXIST"
+    db_path = bus_dir / "bus.db"
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'agy',
+            prompt TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'shell',
+            use_sandbox INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending',
+            exit_code INTEGER,
+            summary TEXT,
+            log_path TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO tasks (id, kind, prompt, cwd, status, exit_code, summary, log_path, created_at, updated_at)
+        VALUES (
+            'task_1700000010_cccccccc',
+            'shell',
+            ?,
+            ?,
+            'pending',
+            NULL,
+            NULL,
+            ?,
+            '2026-01-01T00:00:00.000+00:00',
+            '2026-01-01T00:00:00.000+00:00'
+        );
+        """,
+        (f"touch {marker}", str(work), str(bus_dir / "logs" / "task_1700000010_cccccccc.log")),
+    )
+    conn.execute(
+        """
+        INSERT INTO tasks (id, kind, prompt, cwd, status, exit_code, summary, log_path, created_at, updated_at)
+        VALUES (
+            'task_1700000011_dddddddd',
+            'shell',
+            'echo history',
+            ?,
+            'done',
+            0,
+            'history\n',
+            ?,
+            '2026-01-01T00:01:00.000+00:00',
+            '2026-01-01T00:01:01.000+00:00'
+        );
+        """,
+        (str(work), str(bus_dir / "logs" / "task_1700000011_dddddddd.log")),
+    )
+    conn.commit()
+    conn.close()
+
+    db.init_db(bus_dir)
+    migrated_pending = db.get_task("task_1700000010_cccccccc", bus_dir=bus_dir)
+    migrated_done = db.get_task("task_1700000011_dddddddd", bus_dir=bus_dir)
+    assert migrated_pending is not None
+    assert migrated_pending["status"] == "cancelled"
+    assert migrated_pending["exit_code"] == -15
+    assert "v0.3" in (migrated_pending["summary"] or "")
+    assert migrated_done is not None and migrated_done["status"] == "done"
+
+    # Starting a real Worker must not claim or execute the migrated task.
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=1, skip_shell_probe=True, notify=False)
+    w, thread = _start_worker_thread(cfg)
+    try:
+        time.sleep(0.3)
+    finally:
+        w.stop()
+        thread.join(timeout=5)
+    assert not marker.exists()
+
+
 def test_request_id_conflict_and_command_cwd_validation(tmp_path: Path) -> None:
     bus_dir = tmp_path / "bus"
     work = tmp_path / "work"

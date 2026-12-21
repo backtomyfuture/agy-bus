@@ -70,15 +70,16 @@ Gemini Desktop 的 Task 模式非常擅长原生读写本地代码，也能与�
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
 ```
 
-安装脚本会自动按需准备 `uv` 与 Python 3.11+、克隆并同步 `~/.agy-bus/.venv`、运行测试套件、渲染并加载 `~/Library/LaunchAgents/com.local.agy-bus.worker.plist`、软链 `~/.local/bin/agy-bus`，同时将 `~/.agy-bus/.venv/bin/agy-bus-mcp` 复制到剪贴板。
+安装脚本会自动按需准备 `uv` 与 Python 3.11+、克隆并同步 `~/.agy-bus/.venv`、运行快速自检（加 `--test` 可运行完整 `pytest` 套件）、渲染并加载 `~/Library/LaunchAgents/com.local.agy-bus.worker.plist`（指定 `--no-service` 时完全跳过）、软链 `~/.local/bin/agy-bus`，同时将 `~/.agy-bus/.venv/bin/agy-bus-mcp` 复制到剪贴板。
 
 <details>
 <summary>安装选项与本地源码安装</summary>
 
 ```bash
-# 自定义安装目录、仅安装不启用 LaunchAgent、或卸载
+# 自定义安装目录、跳过 LaunchAgent、运行完整测试或卸载
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --dir ~/tools/agy-bus
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --no-service
+curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --test
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --uninstall
 
 # 或从本地源码安装
