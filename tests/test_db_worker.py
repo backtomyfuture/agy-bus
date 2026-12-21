@@ -702,11 +702,12 @@ def test_worker_notification_threshold_fires_when_exceeded(
         t, _ = db.enqueue_command("sleep 0.2 && echo done", str(work), bus_dir=bus_dir)
         r = _wait_terminal(t["task_id"], bus_dir)
         assert r["status"] == "done"
-        assert len(notifications) == 1
-        assert "done" in notifications[0][0]
     finally:
         w.stop()
         th.join(timeout=5)
+    # Assert after Worker thread finishes execute_task() (send_notification runs post-complete_task).
+    assert len(notifications) == 1
+    assert "done" in notifications[0][0]
 
 
 def test_t04_live_orphan_quarantines_workspace_across_restarts_and_auto_releases(
