@@ -204,6 +204,45 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes], grace_seconds: float 
         logger.debug("Process termination error for pid=%s: %s", pgid, exc)
 
 
+def _cleanup_lingering_process_group(pgid: int, grace_seconds: float = 0.5) -> bool:
+    """Terminate any lingering child processes left in pgid after leader exits; 0ms no-op when empty."""
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + max(0.05, grace_seconds)
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            break
+        time.sleep(0.025)
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        pass
+    return True
+
+
 def send_notification(title: str, message: str) -> None:
     """Send a macOS desktop notification via osascript; never raises."""
     if sys.platform != "darwin":
@@ -295,6 +334,11 @@ class HostCommandWorker:
             meta = dict(self._env_meta)
             exec_path = self._exec_env.get("PATH", "")
 
+        try:
+            quarantined = db.list_quarantined_workspaces(bus_dir=self.config.bus_dir)
+        except Exception:
+            quarantined = []
+
         payload: dict[str, Any] = {
             "worker_pid": os.getpid(),
             "worker_version": __version__,
@@ -308,6 +352,7 @@ class HostCommandWorker:
             "allow_host_commands": self.config.allow_host_commands,
             "allowed_roots": list(self.config.allowed_roots),
             "active_tasks": active_tasks,
+            "quarantined_workspaces": quarantined,
             "path": exec_path,
             **meta,
         }
@@ -432,6 +477,10 @@ class HostCommandWorker:
         writer: output.BoundedLogWriter | None = None
         exec_elapsed = 0.0
         spawned = False
+        proc: subprocess.Popen[bytes] | None = None
+        stop_reading: threading.Event | None = None
+        reader: threading.Thread | None = None
+        terminated_tree = False
 
         try:
             if not db.validate_task_id(task_id):
@@ -451,7 +500,11 @@ class HostCommandWorker:
             )
 
             kind = task.get("kind") or ""
-            expires_dt = _parse_iso_utc(task.get("queue_expires_at"))
+            expires_dt, expiry_err = db.effective_queue_expiry(
+                task.get("created_at"),
+                task.get("queue_expires_at"),
+                self.config.queue_ttl,
+            )
             if kind != "shell":
                 exit_code = -4
                 note = "Rejected legacy non-shell task: agy-bus v2.0 removed non-shell execution."
@@ -471,10 +524,10 @@ class HostCommandWorker:
                 status = "cancelled"
                 exit_code = -15
                 note = "Command cancelled by user before process launch."
-            elif expires_dt is not None and datetime.now(timezone.utc) > expires_dt:
+            elif expiry_err is not None or (expires_dt is not None and datetime.now(timezone.utc) > expires_dt):
                 status = "cancelled"
                 exit_code = -15
-                note = "Queued command expired before execution."
+                note = expiry_err or "Queued command expired before execution."
             else:
                 shell_cmd = env.build_shell_command(command)
                 logger.info("Starting task %s in %s (timeout=%ds)", task_id, cwd, effective_timeout)
@@ -506,10 +559,12 @@ class HostCommandWorker:
                     if db.is_cancel_requested(task_id, bus_dir=self.config.bus_dir):
                         cancelled_by_user = True
                         _terminate_process_tree(proc)
+                        terminated_tree = True
                         break
                     if time.monotonic() - start_mono >= effective_timeout:
                         timed_out = True
                         _terminate_process_tree(proc)
+                        terminated_tree = True
                         break
                     time.sleep(0.1)
 
@@ -517,13 +572,12 @@ class HostCommandWorker:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     _terminate_process_tree(proc, grace_seconds=0.5)
+                    terminated_tree = True
                     try:
                         proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
                         pass
 
-                stop_reading.set()
-                reader.join(timeout=0.5)
                 exec_elapsed = time.monotonic() - start_mono
 
                 if cancelled_by_user:
@@ -541,6 +595,38 @@ class HostCommandWorker:
             exit_code = -1
             note = f"Failed to execute command: {exc}"
         finally:
+            if proc is not None:
+                # Unified lifecycle guard: guarantee no unmanaged leader or lingering background
+                # child survives in this task's process group across normal exit, cancel, timeout,
+                # or internal post-Popen exceptions (e.g., DB failure during set_task_pid).
+                if proc.poll() is None:
+                    _terminate_process_tree(proc, grace_seconds=0.5)
+                    terminated_tree = True
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                elif not terminated_tree:
+                    cleaned = _cleanup_lingering_process_group(proc.pid, grace_seconds=0.5)
+                    if cleaned:
+                        logger.warning(
+                            "Cleaned up lingering background child process(es) in pgid=%s after task %s exited.",
+                            proc.pid,
+                            task_id,
+                        )
+                        lingering_note = "Cleaned up lingering background child process(es) in task process group."
+                        note = f"{note} {lingering_note}".strip() if note else lingering_note
+
+                if stop_reading is not None:
+                    stop_reading.set()
+                if reader is not None and reader.is_alive():
+                    reader.join(timeout=0.5)
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+
             if writer is not None:
                 writer.finalize(status=status, exit_code=exit_code, note=note)
                 reason = note or (f"Command exited with code {exit_code}." if exit_code else "")
@@ -602,7 +688,11 @@ class HostCommandWorker:
                     break
                 busy_snapshot = set(self._busy_workspaces)
 
-            task = db.claim_next_task(busy_workspaces=busy_snapshot, bus_dir=self.config.bus_dir)
+            task = db.claim_next_task(
+                busy_workspaces=busy_snapshot,
+                default_ttl_seconds=self.config.queue_ttl,
+                bus_dir=self.config.bus_dir,
+            )
             if task is None:
                 break
 
@@ -640,19 +730,35 @@ class HostCommandWorker:
                 recovered = db.recover_stale_tasks(bus_dir=self.config.bus_dir)
                 for item in recovered:
                     logger.warning(
-                        "Recovered stale running task %s as 'interrupted' (pgid_alive=%s, pid=%s).",
+                        "Recovered stale running task %s as 'interrupted' (pgid_alive=%s, pid=%s, quarantined=%s).",
                         item["task_id"],
                         item["pgid_alive"],
                         item["pid"],
+                        item.get("quarantined", False),
                     )
             except Exception as exc:
                 logger.exception("Failed recovering stale tasks during startup: %s", exc)
+
+            try:
+                released = db.refresh_quarantined_workspaces(bus_dir=self.config.bus_dir)
+                for item in released:
+                    logger.info(
+                        "Released quarantined workspace %s (former task=%s, pgid=%s exited).",
+                        item["workspace_key"],
+                        item["task_id"],
+                        item["pgid"],
+                    )
+            except Exception as exc:
+                logger.exception("Failed refreshing workspace quarantine during startup: %s", exc)
 
             rejected = db.reject_legacy_tasks(bus_dir=self.config.bus_dir)
             if rejected:
                 logger.warning("Rejected %d legacy pending non-shell task(s).", rejected)
 
-            expired = db.expire_queued_tasks(bus_dir=self.config.bus_dir)
+            expired = db.expire_queued_tasks(
+                default_ttl_seconds=self.config.queue_ttl,
+                bus_dir=self.config.bus_dir,
+            )
             if expired:
                 logger.info("Expired %d stale queued command(s).", expired)
 
@@ -683,7 +789,20 @@ class HostCommandWorker:
                     self._prune_if_needed()
                     self._wake.clear()
                     try:
-                        db.expire_queued_tasks(bus_dir=self.config.bus_dir)
+                        released = db.refresh_quarantined_workspaces(bus_dir=self.config.bus_dir)
+                        if released:
+                            for item in released:
+                                logger.info(
+                                    "Released quarantined workspace %s (former task=%s, pgid=%s exited).",
+                                    item["workspace_key"],
+                                    item["task_id"],
+                                    item["pgid"],
+                                )
+                            self._write_host_state(force=True)
+                        db.expire_queued_tasks(
+                            default_ttl_seconds=self.config.queue_ttl,
+                            bus_dir=self.config.bus_dir,
+                        )
                         db.reject_legacy_tasks(bus_dir=self.config.bus_dir)
                         self._sync_pending_workspace_keys()
                         dispatched = self._poll_and_dispatch(executor)

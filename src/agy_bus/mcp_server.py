@@ -58,13 +58,15 @@ def _default_wait_seconds() -> int:
     return max(0, min(val, cap))
 
 
-def _default_queue_ttl() -> int:
-    raw = os.environ.get("AGY_QUEUE_TTL", "300")
+def _explicit_queue_ttl() -> int | None:
+    """Return explicit bridge-side AGY_QUEUE_TTL override, or None to defer to Worker config."""
+    raw = os.environ.get("AGY_QUEUE_TTL")
+    if raw is None or not raw.strip():
+        return None
     try:
-        val = int(raw)
+        return max(1, int(raw.strip()))
     except ValueError:
-        val = 300
-    return max(1, val)
+        return None
 
 
 def _configure_logging(*, attach_file: bool = False) -> None:
@@ -160,6 +162,38 @@ def _compute_elapsed_seconds(task: dict[str, Any]) -> float | None:
     return round(max(0.0, (end_dt - start_dt).total_seconds()), 1)
 
 
+def _find_matching_quarantine(
+    path: str,
+    quarantined: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not path or not quarantined:
+        return None
+    canon = db.canonicalize_cwd(path)
+    for item in quarantined:
+        ws = item.get("workspace_key")
+        if not isinstance(ws, str) or not ws:
+            continue
+        canon_ws = db.canonicalize_cwd(ws)
+        try:
+            if canon == canon_ws or os.path.commonpath([canon_ws, canon]) == canon_ws:
+                return item
+        except ValueError:
+            continue
+    return None
+
+
+def _read_quarantined_workspaces() -> list[dict[str, Any]]:
+    try:
+        if db.get_db_path().is_file():
+            return db.list_quarantined_workspaces()
+    except Exception:
+        pass
+    state = db.read_host_state()
+    if isinstance(state, dict) and isinstance(state.get("quarantined_workspaces"), list):
+        return [q for q in state["quarantined_workspaces"] if isinstance(q, dict)]
+    return []
+
+
 def _build_hint(task: dict[str, Any], next_read: dict[str, Any] | None) -> str | None:
     status = task["status"]
     tid = task["id"]
@@ -168,6 +202,14 @@ def _build_hint(task: dict[str, Any], next_read: dict[str, Any] | None) -> str |
         worker_alive, _ = _compute_worker_liveness(db.read_host_state())
         if not worker_alive:
             return "Worker appears offline or stale. Run `agy-bus doctor` or `agy-bus restart`."
+        ws_candidate = task.get("workspace_key") or task.get("cwd") or ""
+        q = _find_matching_quarantine(ws_candidate, _read_quarantined_workspaces())
+        if q is not None:
+            return (
+                f"Workspace {q['workspace_key']} is quarantined because interrupted task "
+                f"{q['task_id']} (pgid={q['pgid']}) may still be running. Wait for it to exit, "
+                f"or run `agy-bus unlock {q['workspace_key']}` after verifying."
+            )
         return f"Queued. Poll with get_task_status(task_id, wait_seconds={default_wait})."
     if status == "running":
         if task.get("cancel_requested"):
@@ -209,7 +251,7 @@ async def run_host_command(
             command=command,
             cwd=cwd,
             timeout_seconds=timeout_seconds,
-            queue_ttl_seconds=_default_queue_ttl(),
+            queue_ttl_seconds=_explicit_queue_ttl(),
             request_id=request_id or None,
         )
     except db.RequestIdConflictError as exc:
@@ -411,6 +453,7 @@ def get_host_info(
         else []
     )
 
+    quarantined = _read_quarantined_workspaces()
     info: dict[str, Any] = {
         "worker_alive": worker_alive,
         "bridge_version": __version__,
@@ -430,6 +473,7 @@ def get_host_info(
             "env_degraded_reason": state.get("env_degraded_reason") if state else None,
             "env_refreshed_at": state.get("env_refreshed_at") if state else None,
             "active_tasks": state.get("active_tasks") if state else None,
+            "quarantined_workspaces": quarantined or None,
             "allowed_roots": allowed_roots or None,
             "allowed_roots_invalid": allowed_roots_invalid or None,
         },
@@ -438,6 +482,8 @@ def get_host_info(
         info["cwd"] = db.canonicalize_cwd(cwd)
         if not allowed_roots_invalid:
             info["cwd_allowed"] = env.is_cwd_allowed(cwd, allowed_roots)
+        if _find_matching_quarantine(cwd, quarantined) is not None:
+            info["cwd_quarantined"] = True
     if include_path and host_path:
         info["path"] = host_path
     return info
