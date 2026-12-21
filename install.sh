@@ -25,8 +25,9 @@ Usage / 用法:
 
 Options / 选项:
   --dir <path>                 Install directory (default: $HOME/.agy-bus, or env AGY_BUS_INSTALL_DIR)
-  --no-service                 Skip installing/starting macOS LaunchAgent service
+  --no-service                 Skip installing, writing, and starting macOS LaunchAgent service
   --service                    Install and start macOS LaunchAgent service (enabled by default)
+  --test                       Run the full pytest suite inside the install directory after syncing
   --uninstall, --uninstall-service
                                Stop and remove the macOS LaunchAgent service
   -h, --help                   Show this help message
@@ -109,6 +110,9 @@ resolve_abs_path() {
 
 copy_to_clipboard() {
   local text="$1"
+  if [[ "${AGY_SKIP_CLIPBOARD:-0}" == "1" ]]; then
+    return 0
+  fi
   if command -v pbcopy >/dev/null 2>&1; then
     if printf "%s" "$text" | pbcopy 2>/dev/null; then
       echo "（已复制到剪贴板 / copied to clipboard via pbcopy）"
@@ -120,6 +124,7 @@ copy_to_clipboard() {
 
 INSTALL_DIR="${AGY_BUS_INSTALL_DIR:-}"
 INSTALL_SERVICE=1
+RUN_TESTS=0
 UNINSTALL_SERVICE=0
 
 while [[ $# -gt 0 ]]; do
@@ -148,6 +153,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-service)
       INSTALL_SERVICE=0
+      shift
+      ;;
+    --test)
+      RUN_TESTS=1
       shift
       ;;
     --uninstall|--uninstall-service)
@@ -221,8 +230,36 @@ fi
 echo "==> [$STEP_SYNC] Syncing dependencies and virtual environment with uv..."
 "$UV_BIN" --directory "$PROJECT_DIR" sync
 
-echo "==> [$STEP_TEST] Running offline test suite..."
-"$PROJECT_DIR/.venv/bin/pytest" -q
+if [[ "$RUN_TESTS" -eq 1 ]]; then
+  echo "==> [$STEP_TEST] Running pytest suite in $PROJECT_DIR..."
+  (
+    cd "$PROJECT_DIR"
+    "$PROJECT_DIR/.venv/bin/pytest" -q tests/
+  )
+else
+  echo "==> [$STEP_TEST] Running quick installation self-check..."
+  (
+    cd "$PROJECT_DIR"
+    "$PROJECT_DIR/.venv/bin/python" -c '
+import sqlite3, tempfile
+from pathlib import Path
+import agy_bus, agy_bus.cli, agy_bus.db, agy_bus.env, agy_bus.mcp_server, agy_bus.output, agy_bus.worker
+with tempfile.TemporaryDirectory(prefix="agy_bus_selfcheck_") as td:
+    db_path = agy_bus.db.init_db(Path(td) / "bus")
+    assert db_path.is_file()
+    with sqlite3.connect(str(db_path)) as conn:
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        assert str(mode).lower() == "wal"
+print(f"Self-check OK: agy-bus {agy_bus.__version__}")
+'
+  )
+  for bin_name in agy-bus agy-bus-mcp agy-bus-worker; do
+    if [[ ! -x "$PROJECT_DIR/.venv/bin/$bin_name" ]]; then
+      echo "❌ Missing executable entry point: $PROJECT_DIR/.venv/bin/$bin_name" >&2
+      exit 1
+    fi
+  done
+fi
 
 mkdir -p -m 700 "$PROJECT_DIR/.agy_bus" "$PROJECT_DIR/.agy_bus/logs"
 
@@ -234,7 +271,7 @@ if [[ "$INSTALL_SERVICE" -eq 1 ]]; then
   "$CLI_CMD" install-service --dir "$PROJECT_DIR"
   SERVICE_STATE="active-macos"
 else
-  "$CLI_CMD" install-service --dir "$PROJECT_DIR" --no-load
+  echo "==> Skipping macOS LaunchAgent installation (--no-service)."
 fi
 
 # Expose `agy-bus` in ~/.local/bin for direct CLI usage
@@ -250,7 +287,8 @@ case "$SERVICE_STATE" in
     echo "✅ agy-bus · Host Command MCP v2.0 installed and LaunchAgent Worker is running! (dir: ${PROJECT_DIR})"
     ;;
   *)
-    echo "✅ agy-bus · Host Command MCP v2.0 installed (service load skipped; dir: ${PROJECT_DIR})"
+    echo "✅ agy-bus · Host Command MCP v2.0 installed (LaunchAgent skipped; dir: ${PROJECT_DIR})"
+    echo "   Install service later: ${CLI_CMD} install-service --dir ${PROJECT_DIR}"
     ;;
 esac
 echo "   CLI symlink: ${LOCAL_BIN}/agy-bus"

@@ -70,15 +70,16 @@ Gemini Desktop's Task Mode excels at reading and editing local repositories nati
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash
 ```
 
-The installer bootstraps `uv` (and Python 3.11+ if needed), installs into `~/.agy-bus`, runs the test suite, writes & loads `~/Library/LaunchAgents/com.local.agy-bus.worker.plist`, links `~/.local/bin/agy-bus`, and copies `~/.agy-bus/.venv/bin/agy-bus-mcp` to your clipboard.
+The installer bootstraps `uv` (and Python 3.11+ if needed), installs into `~/.agy-bus`, runs a fast self-check (pass `--test` for the full `pytest` suite), writes & loads `~/Library/LaunchAgents/com.local.agy-bus.worker.plist` (unless `--no-service` is set), links `~/.local/bin/agy-bus`, and copies `~/.agy-bus/.venv/bin/agy-bus-mcp` to your clipboard.
 
 <details>
 <summary>Installer options & manual installation from source</summary>
 
 ```bash
-# Custom install directory, skip LaunchAgent, or uninstall
+# Custom install directory, skip LaunchAgent, run full pytest, or uninstall
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --dir ~/tools/agy-bus
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --no-service
+curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --test
 curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --uninstall
 
 # Or install from a local git clone
