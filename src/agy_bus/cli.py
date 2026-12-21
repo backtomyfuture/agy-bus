@@ -149,6 +149,7 @@ def _cmd_doctor(as_json: bool = False) -> int:
     worker_version = state.get("worker_version") if state else None
     version_compatible = mcp_server._is_version_compatible(__version__, worker_version)
     legacy = db.count_legacy_tasks(bus_dir)
+    quarantined = db.list_quarantined_workspaces(bus_dir)
     host_path = state.get("path") if isinstance(state, dict) and isinstance(state.get("path"), str) else None
     tools = env.resolve_tools(env_path=host_path)
     plist_path = get_plist_path()
@@ -188,6 +189,7 @@ def _cmd_doctor(as_json: bool = False) -> int:
             "env_degraded_reason": state.get("env_degraded_reason") if state else None,
             "tools": tools,
             "legacy_tasks": legacy,
+            "quarantined_workspaces": quarantined,
             "plist_path": str(plist_path),
             "plist_exists": plist_path.is_file(),
             "plist_drift": plist_drift,
@@ -214,6 +216,13 @@ def _cmd_doctor(as_json: bool = False) -> int:
         degraded_note = f" [DEGRADED: {state.get('env_degraded_reason')}]" if state.get("env_degraded") else ""
         print(f"Host env       : shell={state.get('shell')} source={state.get('env_source')}{degraded_note}")
     print("Tools (which)  : " + ", ".join(f"{k}={'OK' if v else 'missing'}" for k, v in tools.items()))
+    if quarantined:
+        print("Quarantined    :")
+        for q in quarantined:
+            print(
+                f"  - {q['workspace_key']} (task={q['task_id']}, pgid={q['pgid']}; "
+                f"unlock via `agy-bus unlock {q['workspace_key']}`)"
+            )
     if plist_drift:
         print("Plist warnings :")
         for issue in plist_drift:
@@ -232,6 +241,11 @@ def _cmd_status(limit: int, status: str | None, cwd: str | None) -> int:
     env_label = f", env={state.get('env_source')}" if state and state.get("env_source") else ""
     hb_label = f" (heartbeat {hb_age}s ago{env_label})" if hb_age is not None else ""
     print(f"Worker: {'ONLINE' if worker_alive else 'OFFLINE'}{hb_label}")
+    quarantined = db.list_quarantined_workspaces(bus_dir)
+    if quarantined:
+        print("Quarantined workspaces:")
+        for q in quarantined:
+            print(f"  - {q['workspace_key']} (task={q['task_id']}, pgid={q['pgid']})")
 
     tasks = db.list_tasks(limit=limit, status=status or None, cwd=cwd or None, bus_dir=bus_dir)
     if not tasks:
@@ -334,6 +348,20 @@ def _cmd_install_service(target_dir: str | None = None, no_load: bool = False) -
             print(f"Loaded macOS LaunchAgent: {PLIST_LABEL}")
 
     _print_recommended_description()
+    return 0
+
+
+def _cmd_unlock(workspace: str | None, unlock_all: bool) -> int:
+    bus_dir = db.get_bus_dir()
+    if not unlock_all and not (workspace and workspace.strip()):
+        print("Specify a workspace path or pass --all.", file=sys.stderr)
+        return 1
+    unlocked = db.unlock_workspace(workspace, unlock_all=unlock_all, bus_dir=bus_dir)
+    if not unlocked:
+        print("No matching quarantined workspace found.")
+        return 0
+    for ws in unlocked:
+        print(f"Unlocked quarantined workspace: {ws}")
     return 0
 
 
@@ -443,6 +471,9 @@ def main(argv: list[str] | None = None) -> None:
     p_install.add_argument("--no-load", action="store_true", help="Write plist without invoking launchctl.")
 
     sub.add_parser("refresh-env", help="Ask the running Worker to re-probe its whitelisted login-shell env.")
+    p_unlock = sub.add_parser("unlock", help="Manually clear quarantined workspace(s) after verifying orphan processes.")
+    p_unlock.add_argument("workspace", nargs="?", default="", help="Workspace root path to unlock.")
+    p_unlock.add_argument("--all", action="store_true", dest="unlock_all", help="Unlock all quarantined workspaces.")
     sub.add_parser("restart", help="Restart the macOS LaunchAgent Worker service.")
 
     p_update = sub.add_parser("update", help="Pull latest agy-bus, sync dependencies, and refresh Worker service.")
@@ -464,6 +495,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(_cmd_install_service(target_dir=args.target_dir or None, no_load=args.no_load))
     elif args.command == "refresh-env":
         sys.exit(_cmd_refresh_env())
+    elif args.command == "unlock":
+        sys.exit(_cmd_unlock(args.workspace or None, args.unlock_all))
     elif args.command == "restart":
         sys.exit(_cmd_restart())
     elif args.command == "update":

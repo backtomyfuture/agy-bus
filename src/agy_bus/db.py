@@ -338,6 +338,17 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS workspace_quarantine (
+                    workspace_key TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    pgid INTEGER NOT NULL,
+                    quarantined_at TEXT NOT NULL,
+                    reason TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_tasks_cwd_created
                 ON tasks (cwd, created_at DESC);
                 """
@@ -437,7 +448,7 @@ def enqueue_command(
     command: str,
     cwd: str,
     timeout_seconds: int = 120,
-    queue_ttl_seconds: int = 300,
+    queue_ttl_seconds: int | None = None,
     request_id: str | None = None,
     workspace_key: str | None = None,
     bus_dir: str | Path | None = None,
@@ -463,10 +474,11 @@ def enqueue_command(
     if not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
         raise ValueError(f"timeout_seconds must be between 1 and {MAX_TIMEOUT_SECONDS}, got: {timeout_seconds}")
 
-    if isinstance(queue_ttl_seconds, bool) or not isinstance(queue_ttl_seconds, int):
-        raise ValueError("queue_ttl_seconds must be an integer")
-    if queue_ttl_seconds < 1:
-        raise ValueError(f"queue_ttl_seconds must be >= 1, got: {queue_ttl_seconds}")
+    if queue_ttl_seconds is not None:
+        if isinstance(queue_ttl_seconds, bool) or not isinstance(queue_ttl_seconds, int):
+            raise ValueError("queue_ttl_seconds must be an integer")
+        if queue_ttl_seconds < 1:
+            raise ValueError(f"queue_ttl_seconds must be >= 1, got: {queue_ttl_seconds}")
 
     clean_request_id = _validate_request_id(request_id)
     req_fp = _request_fingerprint(command, normalized_cwd, timeout_seconds) if clean_request_id else None
@@ -476,7 +488,11 @@ def enqueue_command(
     log_path = str(derive_log_path(task_id, bus_dir))
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat(timespec="milliseconds")
-    queue_expires_at = (now_dt + timedelta(seconds=queue_ttl_seconds)).isoformat(timespec="milliseconds")
+    queue_expires_at = (
+        (now_dt + timedelta(seconds=queue_ttl_seconds)).isoformat(timespec="milliseconds")
+        if queue_ttl_seconds is not None
+        else None
+    )
 
     with _db_conn(bus_dir) as conn:
         try:
@@ -610,8 +626,31 @@ def reject_legacy_tasks(bus_dir: str | Path | None = None) -> int:
             raise
 
 
-def expire_queued_tasks(now_iso: str | None = None, bus_dir: str | Path | None = None) -> int:
-    """Cancel pending shell tasks whose queue_expires_at is malformed or has elapsed."""
+def effective_queue_expiry(
+    created_at: str | None,
+    queue_expires_at: str | None,
+    default_ttl_seconds: int | None = None,
+) -> tuple[datetime | None, str | None]:
+    """Compute effective queue expiry timestamp (explicit queue_expires_at or created_at + Worker TTL)."""
+    if queue_expires_at is not None:
+        exp_dt = _parse_iso_utc(queue_expires_at)
+        if exp_dt is None:
+            return None, "Queued command had malformed queue_expires_at."
+        return exp_dt, None
+    if default_ttl_seconds is not None:
+        created_dt = _parse_iso_utc(created_at)
+        if created_dt is None:
+            return None, "Queued command had malformed created_at."
+        return created_dt + timedelta(seconds=max(1, int(default_ttl_seconds))), None
+    return None, None
+
+
+def expire_queued_tasks(
+    now_iso: str | None = None,
+    default_ttl_seconds: int | None = None,
+    bus_dir: str | Path | None = None,
+) -> int:
+    """Cancel pending shell tasks whose effective queue deadline is malformed or has elapsed."""
     cutoff_str = now_iso or utc_now_iso()
     cutoff_dt = _parse_iso_utc(cutoff_str) or datetime.now(timezone.utc)
     now = cutoff_dt.isoformat(timespec="milliseconds")
@@ -620,18 +659,21 @@ def expire_queued_tasks(now_iso: str | None = None, bus_dir: str | Path | None =
             conn.execute("BEGIN IMMEDIATE;")
             rows = conn.execute(
                 """
-                SELECT id, queue_expires_at FROM tasks
+                SELECT id, created_at, queue_expires_at FROM tasks
                 WHERE status = 'pending'
-                  AND kind = 'shell'
-                  AND queue_expires_at IS NOT NULL;
+                  AND kind = 'shell';
                 """
             ).fetchall()
             expired_updates: list[tuple[str, str, str]] = []
             for row in rows:
-                exp_dt = _parse_iso_utc(row["queue_expires_at"])
-                if exp_dt is None:
-                    expired_updates.append(("Queued command had malformed queue_expires_at.", now, row["id"]))
-                elif exp_dt < cutoff_dt:
+                exp_dt, err_msg = effective_queue_expiry(
+                    row["created_at"],
+                    row["queue_expires_at"],
+                    default_ttl_seconds,
+                )
+                if err_msg is not None:
+                    expired_updates.append((err_msg, now, row["id"]))
+                elif exp_dt is not None and exp_dt < cutoff_dt:
                     expired_updates.append(("Queued command expired before execution.", now, row["id"]))
             if expired_updates:
                 conn.executemany(
@@ -655,9 +697,10 @@ def expire_queued_tasks(now_iso: str | None = None, bus_dir: str | Path | None =
 
 def claim_next_task(
     busy_workspaces: Iterable[str] = (),
+    default_ttl_seconds: int | None = None,
     bus_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
-    """Atomically claim the oldest runnable pending shell task whose workspace_key is resolved and free."""
+    """Atomically claim the oldest runnable pending shell task whose workspace_key is resolved, free, and unquarantined."""
     busy_set = {canonicalize_cwd(w) for w in busy_workspaces if w}
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat(timespec="milliseconds")
@@ -672,6 +715,11 @@ def claim_next_task(
                 if r["wk"]:
                     busy_set.add(canonicalize_cwd(r["wk"]))
 
+            quarantine_rows = conn.execute("SELECT workspace_key FROM workspace_quarantine;").fetchall()
+            for q in quarantine_rows:
+                if q["workspace_key"]:
+                    busy_set.add(canonicalize_cwd(q["workspace_key"]))
+
             pending_rows = conn.execute(
                 """
                 SELECT * FROM tasks
@@ -685,11 +733,13 @@ def claim_next_task(
 
             selected: sqlite3.Row | None = None
             for row in pending_rows:
-                exp_raw = row["queue_expires_at"]
-                if exp_raw is not None:
-                    exp_dt = _parse_iso_utc(exp_raw)
-                    if exp_dt is None or exp_dt < now_dt:
-                        continue
+                exp_dt, err_msg = effective_queue_expiry(
+                    row["created_at"],
+                    row["queue_expires_at"],
+                    default_ttl_seconds,
+                )
+                if err_msg is not None or (exp_dt is not None and exp_dt < now_dt):
+                    continue
                 ws = row["workspace_key"]
                 if not ws:
                     continue
@@ -939,7 +989,7 @@ def _is_pgid_alive(pid: Any) -> bool:
 
 
 def recover_stale_tasks(bus_dir: str | Path | None = None) -> list[dict[str, Any]]:
-    """Mark leftover 'running' tasks as 'interrupted' and report any still-live process groups."""
+    """Mark leftover 'running' tasks as 'interrupted' and quarantine workspaces with still-live process groups."""
     now = utc_now_iso()
     recovered: list[dict[str, Any]] = []
     with _db_conn(bus_dir) as conn:
@@ -952,14 +1002,29 @@ def recover_stale_tasks(bus_dir: str | Path | None = None) -> list[dict[str, Any
                 try:
                     pid = row["pid"]
                     pgid_alive = _is_pgid_alive(pid)
+                    ws_key = canonicalize_cwd(row["workspace_key"] or row["cwd"])
                     summary = (
                         "Worker restarted while task was running; execution outcome is unknown. "
                         "Do NOT blindly retry commands with side effects."
                     )
-                    if pgid_alive:
-                        summary += (
-                            f" Process group pid={pid} still responds to signal 0 "
+                    quarantined = False
+                    if pgid_alive and _is_valid_pgid(pid):
+                        quarantined = True
+                        q_reason = (
+                            f"Interrupted task {row['id']} process group pid={pid} still responds to signal 0 "
                             "(may be orphaned process or reused PID)."
+                        )
+                        summary += (
+                            f" Process group pid={pid} still responds to signal 0; "
+                            "workspace is quarantined until it exits or is unlocked via `agy-bus unlock`."
+                        )
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO workspace_quarantine
+                                (workspace_key, task_id, pgid, quarantined_at, reason)
+                            VALUES (?, ?, ?, ?, ?);
+                            """,
+                            (ws_key, row["id"], int(pid), now, q_reason),
                         )
                     conn.execute(
                         """
@@ -976,9 +1041,10 @@ def recover_stale_tasks(bus_dir: str | Path | None = None) -> list[dict[str, Any
                         {
                             "task_id": row["id"],
                             "cwd": row["cwd"],
-                            "workspace_key": row["workspace_key"],
+                            "workspace_key": ws_key,
                             "pid": pid if _is_valid_pgid(pid) else None,
                             "pgid_alive": pgid_alive,
+                            "quarantined": quarantined,
                             "summary": summary,
                         }
                     )
@@ -1006,11 +1072,82 @@ def recover_stale_tasks(bus_dir: str | Path | None = None) -> list[dict[str, Any
                             "workspace_key": row["workspace_key"],
                             "pid": None,
                             "pgid_alive": False,
+                            "quarantined": False,
                             "summary": fallback_summary,
                         }
                     )
             conn.execute("COMMIT;")
             return recovered
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def list_quarantined_workspaces(bus_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return all currently quarantined workspaces persisted in SQLite."""
+    with _db_conn(bus_dir) as conn:
+        rows = conn.execute(
+            """
+            SELECT workspace_key, task_id, pgid, quarantined_at, reason
+            FROM workspace_quarantine
+            ORDER BY quarantined_at ASC;
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def refresh_quarantined_workspaces(bus_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    """Release quarantined workspaces whose recorded orphan process group has exited."""
+    released: list[dict[str, Any]] = []
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            rows = conn.execute(
+                "SELECT workspace_key, task_id, pgid, quarantined_at, reason FROM workspace_quarantine;"
+            ).fetchall()
+            to_delete: list[tuple[str]] = []
+            for row in rows:
+                if not _is_pgid_alive(row["pgid"]):
+                    to_delete.append((row["workspace_key"],))
+                    released.append(dict(row))
+            if to_delete:
+                conn.executemany(
+                    "DELETE FROM workspace_quarantine WHERE workspace_key = ?;",
+                    to_delete,
+                )
+            conn.execute("COMMIT;")
+            return released
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+
+def unlock_workspace(
+    workspace_key: str | None = None,
+    *,
+    unlock_all: bool = False,
+    bus_dir: str | Path | None = None,
+) -> list[str]:
+    """Manually clear one quarantined workspace (or all) after user verification."""
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            if unlock_all:
+                rows = conn.execute("SELECT workspace_key FROM workspace_quarantine;").fetchall()
+                unlocked = [r["workspace_key"] for r in rows]
+                conn.execute("DELETE FROM workspace_quarantine;")
+                conn.execute("COMMIT;")
+                return unlocked
+            if not workspace_key or not workspace_key.strip():
+                conn.execute("COMMIT;")
+                return []
+            target = canonicalize_cwd(workspace_key)
+            cur = conn.execute(
+                "DELETE FROM workspace_quarantine WHERE workspace_key = ?;",
+                (target,),
+            )
+            conn.execute("COMMIT;")
+            return [target] if cur.rowcount > 0 else []
         except Exception:
             conn.execute("ROLLBACK;")
             raise

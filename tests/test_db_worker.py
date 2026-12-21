@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -703,6 +704,239 @@ def test_worker_notification_threshold_fires_when_exceeded(
         assert r["status"] == "done"
         assert len(notifications) == 1
         assert "done" in notifications[0][0]
+    finally:
+        w.stop()
+        th.join(timeout=5)
+
+
+def test_t04_live_orphan_quarantines_workspace_across_restarts_and_auto_releases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T04: Surviving orphan pgid persists workspace quarantine across restarts until exit or unlock."""
+    from agy_bus import cli, mcp_server
+
+    bus_dir = tmp_path / "bus"
+    work_a = tmp_path / "work_a"
+    work_b = tmp_path / "work_b"
+    work_a.mkdir()
+    work_b.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    db.init_db(bus_dir)
+
+    orphan = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        t_stale, _ = db.enqueue_command(
+            "sleep 30",
+            str(work_a),
+            workspace_key=str(work_a),
+            bus_dir=bus_dir,
+        )
+        conn = db.connect_db(bus_dir)
+        try:
+            conn.execute(
+                "UPDATE tasks SET status='running', pid=?, started_at=? WHERE id=?;",
+                (orphan.pid, db.utc_now_iso(), t_stale["task_id"]),
+            )
+        finally:
+            conn.close()
+
+        # Worker #1 recovers stale task -> quarantines work_a while work_b still runs cleanly.
+        cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+        w1, th1 = _start_worker_thread(cfg)
+        try:
+            t_a, _ = db.enqueue_command("echo blocked-in-a", str(work_a), bus_dir=bus_dir)
+            t_b, _ = db.enqueue_command("echo runs-in-b", str(work_b), bus_dir=bus_dir)
+            r_b = _wait_terminal(t_b["task_id"], bus_dir, timeout=5.0)
+            assert r_b["status"] == "done"
+            time.sleep(0.25)
+            # Task in quarantined work_a MUST stay pending.
+            state_a = db.get_task(t_a["task_id"], bus_dir=bus_dir)
+            assert state_a is not None and state_a["status"] == "pending"
+
+            host_info = mcp_server.get_host_info(cwd=str(work_a))
+            assert host_info.get("cwd_quarantined") is True
+            assert len(host_info.get("quarantined_workspaces", [])) == 1
+
+            status_a = asyncio.run(mcp_server.get_task_status(t_a["task_id"], wait_seconds=0))
+            assert "quarantined" in (status_a.get("hint") or "").lower()
+        finally:
+            w1.stop()
+            th1.join(timeout=5)
+
+        # Worker #2 restarts while orphan is still alive -> quarantine persists!
+        w2, th2 = _start_worker_thread(cfg)
+        try:
+            time.sleep(0.25)
+            state_a2 = db.get_task(t_a["task_id"], bus_dir=bus_dir)
+            assert state_a2 is not None and state_a2["status"] == "pending"
+
+            # Once orphan exits, Worker auto-releases quarantine and runs t_a.
+            orphan.terminate()
+            orphan.wait(timeout=3)
+            r_a = _wait_terminal(t_a["task_id"], bus_dir, timeout=5.0)
+            assert r_a["status"] == "done"
+            assert "blocked-in-a" in r_a["summary"]
+            assert db.list_quarantined_workspaces(bus_dir) == []
+        finally:
+            w2.stop()
+            th2.join(timeout=5)
+
+        # Verify manual CLI unlock also works for a quarantined workspace.
+        orphan2 = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        try:
+            t_stale2, _ = db.enqueue_command("sleep 30", str(work_a), workspace_key=str(work_a), bus_dir=bus_dir)
+            conn = db.connect_db(bus_dir)
+            try:
+                conn.execute(
+                    "UPDATE tasks SET status='running', pid=?, started_at=? WHERE id=?;",
+                    (orphan2.pid, db.utc_now_iso(), t_stale2["task_id"]),
+                )
+            finally:
+                conn.close()
+            db.recover_stale_tasks(bus_dir=bus_dir)
+            assert len(db.list_quarantined_workspaces(bus_dir)) == 1
+            assert cli._cmd_unlock(str(work_a), unlock_all=False) == 0
+            assert db.list_quarantined_workspaces(bus_dir) == []
+        finally:
+            orphan2.terminate()
+            orphan2.wait(timeout=3)
+    finally:
+        if orphan.poll() is None:
+            orphan.terminate()
+            orphan.wait(timeout=3)
+
+
+def test_t05_t06_background_child_cleaned_on_normal_exit_and_cancel_race(tmp_path: Path) -> None:
+    """T05 & T06: Background children in task pgid are cleaned on normal exit and cancel/exit races."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+    w, th = _start_worker_thread(cfg)
+    try:
+        # T05: Shell exits 0 while a TERM-ignoring background child is still alive in the same pgid.
+        pid_file = tmp_path / "lingering.pid"
+        t_bg, _ = db.enqueue_command(
+            f"(bash -c 'trap \"\" TERM; sleep 30' & echo $! > {pid_file}; echo done)",
+            str(work),
+            timeout_seconds=10,
+            bus_dir=bus_dir,
+        )
+        r_bg = _wait_terminal(t_bg["task_id"], bus_dir, timeout=6.0)
+        assert r_bg["status"] == "done"
+        assert "done" in r_bg["summary"]
+        assert pid_file.exists()
+        bg_pid = int(pid_file.read_text().strip())
+        time.sleep(0.1)
+        with pytest.raises(ProcessLookupError):
+            os.kill(bg_pid, 0)
+
+        # T06: Cancel racing against rapid shell exit never leaves running tasks or surviving children.
+        race_pid_file = tmp_path / "race.pid"
+        t_race, _ = db.enqueue_command(
+            f"sleep 30 & echo $! > {race_pid_file}; sleep 0.08; echo raced",
+            str(work),
+            timeout_seconds=10,
+            bus_dir=bus_dir,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not race_pid_file.exists():
+            time.sleep(0.01)
+        db.cancel_task(t_race["task_id"], bus_dir=bus_dir)
+        r_race = _wait_terminal(t_race["task_id"], bus_dir, timeout=6.0)
+        assert r_race["status"] in ("done", "cancelled")
+        if race_pid_file.exists():
+            race_pid = int(race_pid_file.read_text().strip())
+            time.sleep(0.1)
+            with pytest.raises(ProcessLookupError):
+                os.kill(race_pid, 0)
+    finally:
+        w.stop()
+        th.join(timeout=5)
+
+
+def test_t07_worker_queue_ttl_governs_mcp_enqueued_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T07: Worker's AGY_QUEUE_TTL enforces expiry even when MCP Bridge has no AGY_QUEUE_TTL set."""
+    from agy_bus import mcp_server
+
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    monkeypatch.delenv("AGY_QUEUE_TTL", raising=False)
+
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.05,
+        max_workers=1,
+        queue_ttl=1,
+        skip_shell_probe=True,
+        notify=False,
+    )
+    w, th = _start_worker_thread(cfg)
+    try:
+        # Block workspace for 2.2s, then enqueue second task via MCP Bridge (no bridge AGY_QUEUE_TTL).
+        t1 = asyncio.run(mcp_server.run_host_command("sleep 2.2 && echo first", str(work), wait_seconds=0))
+        time.sleep(0.25)
+        t2 = asyncio.run(mcp_server.run_host_command("echo should-expire", str(work), wait_seconds=0))
+        raw_t2 = db.get_task(t2["task_id"], bus_dir=bus_dir)
+        assert raw_t2 is not None and raw_t2["queue_expires_at"] is None
+
+        r2 = _wait_terminal(t2["task_id"], bus_dir, timeout=5.0)
+        assert r2["status"] == "cancelled"
+        assert "expired" in (r2["summary"] or "").lower()
+
+        r1 = _wait_terminal(t1["task_id"], bus_dir, timeout=5.0)
+        assert r1["status"] == "done"
+    finally:
+        w.stop()
+        th.join(timeout=5)
+
+
+def test_t10_post_popen_exception_cleans_up_spawned_process_group(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T10: If persisting PID fails after Popen, Worker must terminate the spawned process group."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    pid_file = tmp_path / "spawned.pid"
+    seen_pid: list[int] = []
+
+    def _boom_set_pid(task_id: str, pid: int, bus_dir: str | Path | None = None) -> None:
+        seen_pid.append(pid)
+        raise RuntimeError("simulated DB failure right after Popen")
+
+    monkeypatch.setattr(db, "set_task_pid", _boom_set_pid)
+
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=1, skip_shell_probe=True, notify=False)
+    w, th = _start_worker_thread(cfg)
+    try:
+        t, _ = db.enqueue_command(
+            f"echo $$ > {pid_file}; sleep 30",
+            str(work),
+            timeout_seconds=10,
+            bus_dir=bus_dir,
+        )
+        r = _wait_terminal(t["task_id"], bus_dir, timeout=6.0)
+        assert r["status"] == "failed"
+        assert r["exit_code"] == -1
+        assert "simulated DB failure" in (r["summary"] or "")
+        assert len(seen_pid) == 1
+        time.sleep(0.15)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(seen_pid[0], 0)
     finally:
         w.stop()
         th.join(timeout=5)
