@@ -15,7 +15,7 @@ from collections import deque
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-from agy_bus import __version__, db, env, mcp_server, worker
+from agy_bus import __version__, db, env, mcp_server, output, worker
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PLIST_LABEL = "com.local.agy-bus.worker"
@@ -268,29 +268,16 @@ def _cmd_logs(task_id: str | None, lines: int) -> int:
     safe_lines = max(1, min(int(lines), 1000))
     logs_dir = db.get_logs_dir(bus_dir)
 
+    if logs_dir.is_symlink():
+        print(f"Refusing symlinked logs directory: {logs_dir}", file=sys.stderr)
+        return 1
+
     if task_id:
-        if logs_dir.is_symlink():
-            print(f"Refusing symlinked logs directory: {logs_dir}", file=sys.stderr)
+        if not db.validate_task_id(task_id):
+            print(f"Invalid task_id (refusing log access): {task_id}", file=sys.stderr)
             return 1
-        if db.validate_task_id(task_id):
-            target = db.derive_log_path(task_id, bus_dir)
-        else:
-            task = db.get_task(task_id, bus_dir=bus_dir)
-            if task is None or not task.get("log_path"):
-                print(f"Task not found: {task_id}", file=sys.stderr)
-                return 1
-            candidate = Path(task["log_path"])
-            if candidate.parent != logs_dir:
-                print(f"Log path rejected outside {logs_dir}", file=sys.stderr)
-                return 1
-            target = candidate
-        if target.is_symlink():
-            print(f"Refusing symlinked log file: {target}", file=sys.stderr)
-            return 1
+        target = db.derive_log_path(task_id, bus_dir)
     else:
-        if logs_dir.is_symlink():
-            print(f"Refusing symlinked logs directory: {logs_dir}", file=sys.stderr)
-            return 1
         candidates = [
             logs_dir / "worker.launchd.stderr.log",
             logs_dir / "mcp_server.log",
@@ -301,13 +288,17 @@ def _cmd_logs(task_id: str | None, lines: int) -> int:
             return 1
         target = max(existing, key=lambda p: p.stat().st_mtime)
 
-    if not target.is_file():
+    try:
+        with output.open_regular_log_readonly(target, mode="r", expected_dir=logs_dir) as (fh, _info):
+            tail = deque(fh, maxlen=safe_lines)
+    except FileNotFoundError:
         print(f"Log file does not exist yet: {target}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"Refusing unsafe or unreadable log file {target}: {exc}", file=sys.stderr)
         return 1
 
     print(f"==> {target} (last {safe_lines} lines) <==")
-    with target.open("r", encoding="utf-8", errors="replace") as fh:
-        tail = deque(fh, maxlen=safe_lines)
     sys.stdout.write("".join(tail))
     return 0
 

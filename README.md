@@ -10,7 +10,7 @@
 
 **No `agy` CLI required.**
 
-[![Version](https://img.shields.io/badge/Version-v2.0.0-0EA5E9?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.0.1-0EA5E9?style=flat-square)](./CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Stdio](https://img.shields.io/badge/MCP-Stdio%20%C2%B7%206%20Tools-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
@@ -135,7 +135,7 @@ Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool
 
 | Tool | Parameters | Annotations | Purpose |
 | :--- | :--- | :--- | :--- |
-| `run_host_command` | `command`, `cwd`, `timeout_seconds=120`, `wait_seconds=-1`, `request_id=""` | `readOnly=false` | Enqueue a host command and wait briefly (`-1` → `15s`, clamped to `AGY_MAX_WAIT_SECONDS=17`). Supports `request_id` idempotency with payload conflict detection. |
+| `run_host_command` | `command`, `cwd`, `timeout_seconds=120`, `wait_seconds=-1`, `request_id=""` | `readOnly=false` | Enqueue a host command and wait briefly (`-1` → `15s`, end-to-end call budget clamped to `AGY_MAX_WAIT_SECONDS=17`). Supports `request_id` idempotency (valid while the task remains in history, default 14d / ≥50 tasks) with payload conflict detection. |
 | `get_task_status` | `task_id`, `wait_seconds=0` | `readOnly=true`, `idempotent=true` | Non-blocking async wait (`50ms → 100ms → 250ms`), returning status, `exit_code`, bounded ANSI-cleaned `summary`, `next_read`, and `hint`. |
 | `read_task_output` | `task_id`, `start_line=0`, `end_line=0`, `search=""`, `context_lines=3`, `max_chars=4000`, `cursor=""` | `readOnly=true`, `idempotent=true` | Read 1-based line ranges or literal search matches with deterministic pagination. `start_line=0` auto-jumps to the failure evidence window when truncated. |
 | `cancel_task` | `task_id` | `idempotent=true` | Immediately cancel a `pending` command or terminate a `running` process group (`SIGTERM → SIGKILL`). |
@@ -229,6 +229,7 @@ agy-bus status [--cwd DIR]  # Show Worker liveness and recent tasks
 agy-bus logs [task_id]      # Tail Worker/MCP stderr logs or inspect a task log
 agy-bus install-service     # Render (preserving custom env vars) & load v2.0 LaunchAgent plist
 agy-bus refresh-env         # Trigger live Worker to re-probe whitelisted login-shell env
+agy-bus unlock [DIR|--all]  # Clear workspace quarantine after verifying orphan processes
 agy-bus restart             # Reload the LaunchAgent Worker
 agy-bus update              # Git pull, uv sync, warn on legacy state, refresh LaunchAgent
 agy-bus clean [--dry-run]   # Prune old terminal tasks & logs (default: >14 days, keep >=50)
@@ -246,7 +247,8 @@ agy-bus worker | mcp        # Run Worker or stdio MCP server in the foreground
 | `AGY_QUEUE_TTL` | `300` | Max queue wait before pending tasks auto-cancel |
 | `AGY_MAX_LOG_BYTES` | `10485760` | Per-task disk log cap (10 MiB); stdout/stderr continues draining past cap |
 | `AGY_DEFAULT_WAIT_SECONDS` | `15` | Default sync wait when `wait_seconds=-1` |
-| `AGY_MAX_WAIT_SECONDS` | `17` | Max wait clamp (`15..120`; default `17s` stays below Gemini's `20s` timeout) |
+| `AGY_MAX_WAIT_SECONDS` | `17` | Max end-to-end MCP call wait budget (`15..120`; default `17s` stays below Gemini's `20s` timeout) |
+| `AGY_MCP_DB_BUSY_TIMEOUT_MS` | `2000` | Max SQLite lock wait in MCP Bridge (`100..5000` ms) before returning retryable `db_busy` |
 | `AGY_NOTIFY` | `1` | macOS Notification Center alerts (`0` to disable) |
 | `AGY_NOTIFY_MIN_SECONDS` | `25` | Minimum execution duration before sending a completion notification |
 | `AGY_ALLOW_HOST_COMMANDS` | `1` | Set `0` to disable command execution on the Worker |
