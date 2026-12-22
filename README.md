@@ -10,7 +10,7 @@
 
 **No `agy` CLI required.**
 
-[![Version](https://img.shields.io/badge/Version-v2.0.2-0EA5E9?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.0.3-0EA5E9?style=flat-square)](./CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Stdio](https://img.shields.io/badge/MCP-Stdio%20%C2%B7%206%20Tools-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
@@ -49,7 +49,7 @@ Gemini Desktop's Task Mode excels at reading and editing local repositories nati
 
 ## Architecture
 
-<img src="assets/architecture.svg" alt="agy-bus v2.0.2 Architecture Diagram" width="100%" />
+<img src="assets/architecture.svg" alt="agy-bus v2.0.3 Architecture Diagram" width="100%" />
 
 ### Key Design Highlights
 
@@ -202,7 +202,7 @@ Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool
 ```json
 {
   "worker_alive": true,
-  "bridge_version": "2.0.2",
+  "bridge_version": "2.0.3",
   "version_compatible": true,
   "bus_dir": "/Users/you/.agy-bus/.agy_bus",
   "max_wait_seconds": 17,
@@ -216,7 +216,7 @@ Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool
     "uv": "/Users/you/.local/bin/uv"
   },
   "allow_host_commands": true,
-  "worker_version": "2.0.2",
+  "worker_version": "2.0.3",
   "worker_pid": 57990,
   "heartbeat_age_seconds": 4.2,
   "shell": "/bin/zsh",
@@ -255,7 +255,7 @@ See [`SECURITY.md`](./SECURITY.md) for the full threat model and vulnerability r
 ### CLI Commands
 
 ```bash
-agy-bus doctor [--json]     # Health check: Python, DB perms, legacy rows, Worker, tools, plist drift
+agy-bus doctor [--json] [--strict] [--read-only]  # Readiness check (DB, legacy rows, Worker, tools, service logs, plist drift)
 agy-bus status [--cwd DIR] [--workspace DIR]  # Show Worker liveness and recent tasks
 agy-bus logs [task_id]      # Tail Worker/MCP stderr logs or inspect a task log
 agy-bus install-service     # Render (preserving custom env vars) & load v2.0 LaunchAgent plist
@@ -263,9 +263,11 @@ agy-bus refresh-env         # Trigger live Worker to re-probe whitelisted login-
 agy-bus unlock [DIR|--all]  # Clear workspace quarantine after verifying orphan processes
 agy-bus restart             # Reload the LaunchAgent Worker
 agy-bus update              # Git pull, uv sync, warn on legacy state, refresh LaunchAgent
-agy-bus clean [--dry-run]   # Prune old terminal tasks & logs (default: >14 days, keep >=50)
+agy-bus clean [--dry-run] [--service-logs] [--service-log-max-bytes N]  # Prune old tasks & truncate service logs in place
 agy-bus worker | mcp        # Run Worker or stdio MCP server in the foreground
 ```
+
+> Stop all service log writers before truncating service logs. Concurrent writes may be lost; `--dry-run` previews the cleanup.
 
 ### Environment Variables
 

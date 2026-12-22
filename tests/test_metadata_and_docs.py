@@ -108,7 +108,7 @@ def _check_yaml_no_tabs_and_basic_indent(text: str, path: Path) -> None:
 
 def test_version_consistency_across_repo() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == __version__ == "2.0.2"
+    assert pyproject["project"]["version"] == __version__ == "2.0.3"
     dev_deps = " ".join(pyproject["dependency-groups"]["dev"])
     lint_deps = " ".join(pyproject["dependency-groups"]["lint"])
     assert "ruff" not in dev_deps, "ruff must stay in the optional lint group, not dev"
@@ -124,11 +124,14 @@ def test_version_consistency_across_repo() -> None:
     assert f"Version-v{__version__}-" in readme_zh
     assert f"agy-bus v{__version__} Architecture Diagram" in readme_en
     assert f"agy-bus v{__version__}" in readme_zh
+    assert "Version-v2.0.2-" not in readme_en
+    assert "Version-v2.0.2-" not in readme_zh
     assert "Version-v2.0.1-" not in readme_en
     assert "Version-v2.0.1-" not in readme_zh
 
     svg_text = (REPO_ROOT / "assets" / "architecture.svg").read_text(encoding="utf-8")
     assert f"v{__version__}" in svg_text
+    assert "v2.0.2" not in svg_text
     assert "v2.0.1" not in svg_text
 
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")

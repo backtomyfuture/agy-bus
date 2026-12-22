@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.backtomyfuture/agy-bus",
   "description": "Host Command MCP — reliable async macOS host command runner for Gemini Desktop (no agy CLI required)",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "websiteUrl": "https://github.com/backtomyfuture/agy-bus",
   "repository": {
     "url": "https://github.com/backtomyfuture/agy-bus",

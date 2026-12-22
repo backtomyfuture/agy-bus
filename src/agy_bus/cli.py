@@ -199,28 +199,68 @@ def _count_legacy_log_permissions(bus_dir: Path) -> tuple[int, str | None]:
     return 0, None
 
 
-def _cmd_doctor(as_json: bool = False) -> int:
+def _format_service_logs_summary(service_logs_info: dict) -> str:
+    if service_logs_info.get("logs_dir_unsafe"):
+        return "UNSAFE (symlinked or unreadable logs/)"
+    files = service_logs_info.get("files") or {}
+    skipped = service_logs_info.get("skipped_unsafe") or []
+    total_bytes = int(service_logs_info.get("total_bytes") or 0)
+    if not files:
+        base = "none (0 B)"
+    else:
+        detail = ", ".join(f"{name}={_format_bytes(int(size))}" for name, size in files.items())
+        base = f"{_format_bytes(total_bytes)} ({detail})"
+    if skipped:
+        base += f" [skipped unsafe: {', '.join(skipped)}]"
+    return base
+
+
+def _cmd_doctor(as_json: bool = False, strict: bool = False, read_only: bool = False) -> int:
     bus_dir: Path | None = None
     db_path: Path | None = None
     db_error: str | None = None
     db_ok = False
+    schema_version: int | None = None
+    schema_ready = False
     state = None
     legacy: dict[str, int] = {"total": 0, "pending": 0}
     quarantined: list[dict] = []
     try:
         bus_dir = db.get_bus_dir()
         db_path = db.get_db_path(bus_dir)
-        db_path = db.init_db(bus_dir)
-        db_ok = db_path.is_file()
-        state = db.read_host_state(bus_dir)
-        legacy = db.count_legacy_tasks(bus_dir)
-        quarantined = db.list_quarantined_workspaces(bus_dir)
+        if read_only:
+            try:
+                db_info = db.inspect_db_readonly(bus_dir)
+            except FileNotFoundError:
+                db_ok = False
+                db_error = "SQLite DB does not exist (read-only mode did not create it)"
+            else:
+                db_path = db_info["db_path"]
+                db_ok = True
+                schema_version = db_info["schema_version"]
+                schema_ready = bool(db_info["schema_ready"])
+                legacy = db_info["legacy"]
+                quarantined = db_info["quarantined"]
+        else:
+            db_path = db.init_db(bus_dir)
+            db_ok = db_path.is_file()
+            schema_version = db.CURRENT_SCHEMA_VERSION if db_ok else None
+            schema_ready = bool(db_ok)
+            legacy = db.count_legacy_tasks(bus_dir)
+            quarantined = db.list_quarantined_workspaces(bus_dir)
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
         db_ok = False
         db_error = str(exc)
-        state = None
+        schema_version = None
+        schema_ready = False
         legacy = {"total": 0, "pending": 0}
         quarantined = []
+
+    if bus_dir is not None:
+        try:
+            state = db.read_host_state(bus_dir)
+        except (OSError, ValueError, RuntimeError):
+            state = None
 
     state_valid = isinstance(state, dict)
     worker_alive, hb_age = mcp_server._compute_worker_liveness(state if state_valid else None)
@@ -239,6 +279,55 @@ def _cmd_doctor(as_json: bool = False) -> int:
     tools = env.resolve_tools(env_path=host_path)
     plist_path = get_plist_path()
     plist_drift = _check_plist_drift(plist_path)
+    if bus_dir is not None:
+        service_logs_info = output.inspect_service_logs(bus_dir)
+    else:
+        service_logs_info = {
+            "logs_dir_unsafe": True,
+            "logs_dir_exists": False,
+            "files": {},
+            "total_bytes": 0,
+            "skipped_unsafe": [],
+        }
+
+    issues: list[str] = []
+    if not db_ok:
+        issues.append(f"SQLite DB not ready: {db_error or 'missing'}")
+    elif read_only and not schema_ready:
+        issues.append(
+            f"SQLite schema or journal mode is not ready for v{db.CURRENT_SCHEMA_VERSION} "
+            f"(user_version={schema_version}); run `agy-bus doctor` or start the Worker to migrate."
+        )
+    if not worker_alive:
+        if state is None:
+            issues.append("Worker is not started (run `agy-bus install-service` or `agy-bus worker`).")
+        elif hb_age is None:
+            issues.append("Worker is offline (heartbeat timestamp invalid or missing).")
+        else:
+            issues.append(f"Worker is offline (last heartbeat {hb_age}s ago).")
+    elif not version_compatible:
+        issues.append(
+            f"Bridge/Worker major version mismatch (bridge={__version__}, worker={worker_version})."
+        )
+    if worker_alive and state_valid and state.get("allow_host_commands") is False:
+        issues.append("Worker has host commands disabled (AGY_ALLOW_HOST_COMMANDS=0).")
+    if worker_degraded:
+        issues.append(
+            f"Worker persistence degraded (pending_completions={pending_completions}, "
+            f"error={last_persistence_error or 'unknown'})."
+        )
+    for drift_issue in plist_drift:
+        issues.append(drift_issue)
+    if quarantined:
+        issues.append(
+            f"{len(quarantined)} quarantined workspace(s); verify orphan processes and run `agy-bus unlock`."
+        )
+    if legacy["pending"] > 0:
+        issues.append(
+            f"{legacy['pending']} pending legacy non-shell task(s) must be rejected by the v2.0 Worker."
+        )
+    ready = len(issues) == 0
+
     hints: list[str] = []
     if db_error is not None:
         hints.append(f"SQLite bus initialization failed: {db_error}")
@@ -251,6 +340,12 @@ def _cmd_doctor(as_json: bool = False) -> int:
             hints.append(log_perm_hint)
     else:
         legacy_log_permissions_count = 0
+    if int(service_logs_info.get("total_bytes") or 0) > output.SERVICE_LOG_WARN_TOTAL_BYTES:
+        hints.append(
+            f"Service logs total {_format_bytes(int(service_logs_info['total_bytes']))} "
+            f"(> {_format_bytes(output.SERVICE_LOG_WARN_TOTAL_BYTES)}); "
+            "preview cleanup with `agy-bus clean --service-logs --dry-run`."
+        )
 
     venv_mcp = Path(sys.executable).parent / "agy-bus-mcp"
     mcp_path = str(venv_mcp) if venv_mcp.exists() else (shutil.which("agy-bus-mcp") or str(venv_mcp))
@@ -270,10 +365,14 @@ def _cmd_doctor(as_json: bool = False) -> int:
         bus_dir_display = os.environ.get("AGY_BUS_DIR") or str(db.DEFAULT_BUS_DIR)
     db_mode = _octal_mode(db_path) if db_path is not None else None
     db_path_display = str(db_path) if db_path is not None else None
+    exit_code = (0 if ready else 1) if strict else (0 if db_ok else 1)
 
     if as_json:
         payload = {
             "ok": bool(db_ok),
+            "ready": ready,
+            "issues": issues,
+            "read_only": bool(read_only),
             "version": __version__,
             "platform": platform.system(),
             "python_version": platform.python_version(),
@@ -301,6 +400,7 @@ def _cmd_doctor(as_json: bool = False) -> int:
             "tools": tools,
             "legacy_tasks": legacy,
             "legacy_log_permissions_count": legacy_log_permissions_count,
+            "service_logs": service_logs_info,
             "quarantined_workspaces": quarantined,
             "plist_path": str(plist_path),
             "plist_exists": plist_path.is_file(),
@@ -309,14 +409,18 @@ def _cmd_doctor(as_json: bool = False) -> int:
             "recommended_mcp_description": RECOMMENDED_MCP_DESCRIPTION,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-        return 0 if db_ok else 1
+        return exit_code
 
-    print(f"agy-bus · Host Command MCP doctor (v{__version__})")
+    mode_suffix = " [read-only]" if read_only else ""
+    print(f"agy-bus · Host Command MCP doctor (v{__version__}){mode_suffix}")
     print("=" * 56)
+    readiness_label = "READY" if ready else f"NOT READY ({len(issues)} issue(s))"
+    print(f"Readiness      : {readiness_label}")
     print(f"Platform       : {platform.system()} {platform.release()} (Python {platform.python_version()})")
     print(f"Bus directory  : {bus_dir_display} ({_format_bytes(bus_size_bytes)}, mode={dir_mode})")
     db_status_label = "OK" if db_ok else (f"ERROR ({db_error})" if db_error else "MISSING")
     print(f"SQLite DB      : {db_path_display} ({db_status_label}, mode={db_mode})")
+    print(f"Service logs   : {_format_service_logs_summary(service_logs_info)}")
     print(f"Legacy tasks   : total={legacy['total']} pending={legacy['pending']}")
     print(f"agy-bus in PATH: {cli_in_path or 'NOT IN PATH (symlink ~/.local/bin/agy-bus)'}")
     if worker_alive:
@@ -341,6 +445,10 @@ def _cmd_doctor(as_json: bool = False) -> int:
         degraded_note = f" [DEGRADED: {state.get('env_degraded_reason')}]" if state.get("env_degraded") else ""
         print(f"Host env       : shell={state.get('shell')} source={state.get('env_source')}{degraded_note}")
     print("Tools (which)  : " + ", ".join(f"{k}={'OK' if v else 'missing'}" for k, v in tools.items()))
+    if issues:
+        print("Issues         :")
+        for issue in issues:
+            print(f"  - {issue}")
     if quarantined:
         print("Quarantined    :")
         for q in quarantined:
@@ -360,7 +468,7 @@ def _cmd_doctor(as_json: bool = False) -> int:
     print("Gemini Desktop Local MCP Command:")
     print(f"  {mcp_path}")
     _print_recommended_description()
-    return 0 if db_ok else 1
+    return exit_code
 
 
 def _validate_status_filter_path(value: str | None, flag: str) -> str | None:
@@ -466,15 +574,74 @@ def _cmd_logs(task_id: str | None, lines: int) -> int:
     return 0
 
 
-def _cmd_clean(days: int, keep_min: int, dry_run: bool) -> int:
-    bus_dir = db.get_bus_dir()
-    res = db.prune_tasks(keep_days=days, keep_min=keep_min, dry_run=dry_run, bus_dir=bus_dir)
+def _cmd_clean(
+    days: int,
+    keep_min: int,
+    dry_run: bool,
+    service_logs: bool = False,
+    service_log_max_bytes: int = output.DEFAULT_SERVICE_LOG_MAX_BYTES,
+) -> int:
+    if service_log_max_bytes < 0:
+        print(f"Error: --service-log-max-bytes must be >= 0, got {service_log_max_bytes}.", file=sys.stderr)
+        return 1
+    try:
+        bus_dir = db.get_bus_dir()
+    except (OSError, RuntimeError) as exc:
+        print(f"Error: invalid AGY_BUS_DIR: {exc}", file=sys.stderr)
+        return 1
+
+    svc_res: dict | None = None
+    if service_logs:
+        if not dry_run:
+            print("Warning: stop all service log writers before truncation; concurrent writes may be lost.", file=sys.stderr)
+        try:
+            svc_res = output.clean_service_logs(
+                bus_dir,
+                max_bytes=service_log_max_bytes,
+                dry_run=dry_run,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"Error: failed to maintain service logs: {exc}", file=sys.stderr)
+            return 1
+
+    try:
+        res = db.prune_tasks(keep_days=days, keep_min=keep_min, dry_run=dry_run, bus_dir=bus_dir)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if svc_res is not None:
+            if not dry_run and svc_res["files_cleaned"]:
+                print(f"Service logs already truncated: {svc_res['files_cleaned']} file(s), "
+                      f"{_format_bytes(svc_res['freed_bytes'])} reclaimed.", file=sys.stderr)
+            for name, error in svc_res["errors"].items():
+                print(f"Error cleaning {name}: {error}", file=sys.stderr)
+        print(f"Error: failed to prune tasks: {exc}", file=sys.stderr)
+        return 1
     prefix = "[dry-run] Would prune" if dry_run else "Pruned"
     print(
         f"{prefix} {res['deleted_tasks']} task(s) and {res['deleted_logs']} log file(s) "
         f"({_format_bytes(res['freed_bytes'])}; retention={res['keep_days']}d, keep_min={res['keep_min']})."
     )
-    return 0
+    if svc_res is not None:
+        svc_prefix = "[dry-run] Would truncate" if dry_run else "Truncated"
+        reclaimed = svc_res["would_reclaim_bytes"] if dry_run else svc_res["freed_bytes"]
+        print(
+            f"{svc_prefix} {svc_res['files_cleaned']}/{svc_res['files_checked']} service log file(s) "
+            f"({_format_bytes(reclaimed)}; max_bytes={svc_res['max_bytes']})."
+        )
+        for fname, info in svc_res["details"].items():
+            if info["freed_bytes"] > 0:
+                print(
+                    f"  - {fname}: {_format_bytes(info['before_bytes'])} -> "
+                    f"{_format_bytes(info['after_bytes'])} (freed {_format_bytes(info['freed_bytes'])})"
+                )
+        if svc_res["errors"]:
+            for name, error in svc_res["errors"].items():
+                print(f"Error cleaning {name}: {error}", file=sys.stderr)
+        if svc_res["skipped_unsafe"]:
+            print(
+                f"Warning: skipped unsafe service log path(s): {', '.join(svc_res['skipped_unsafe'])}",
+                file=sys.stderr,
+            )
+    return 1 if svc_res is not None and svc_res["errors"] else 0
 
 
 def _cmd_install_service(target_dir: str | None = None, no_load: bool = False) -> int:
@@ -642,6 +809,17 @@ def main(argv: list[str] | None = None) -> None:
 
     p_doctor = sub.add_parser("doctor", help="Check Python, bus.db perms, Worker health, tools, and plist drift.")
     p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output.")
+    p_doctor.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero unless end-to-end readiness checks pass.",
+    )
+    p_doctor.add_argument(
+        "--read-only",
+        action="store_true",
+        dest="read_only",
+        help="Inspect bus state strictly read-only without creating files or migrating schema.",
+    )
 
     p_status = sub.add_parser("status", help="Show Worker status and recent tasks.")
     p_status.add_argument("--limit", type=int, default=10, help="Max tasks to show (default: 10).")
@@ -657,6 +835,19 @@ def main(argv: list[str] | None = None) -> None:
     p_clean.add_argument("--days", type=int, default=14, help="Remove terminal tasks older than N days (default: 14).")
     p_clean.add_argument("--keep-min", type=int, default=50, help="Always retain at least N newest tasks (default: 50).")
     p_clean.add_argument("--dry-run", action="store_true", help="Preview what would be removed without deleting.")
+    p_clean.add_argument(
+        "--service-logs",
+        action="store_true",
+        dest="service_logs",
+        help="Also preview or truncate service logs in place; stop all writers first to prevent data loss.",
+    )
+    p_clean.add_argument(
+        "--service-log-max-bytes",
+        type=int,
+        default=output.DEFAULT_SERVICE_LOG_MAX_BYTES,
+        dest="service_log_max_bytes",
+        help=f"Max tail bytes to keep per service log (default: {output.DEFAULT_SERVICE_LOG_MAX_BYTES}; 0 truncates to empty).",
+    )
 
     p_install = sub.add_parser("install-service", help="Render and optionally load the macOS LaunchAgent plist.")
     p_install.add_argument("--dir", default="", dest="target_dir", help="Project install directory (default: repo root).")
@@ -676,13 +867,21 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
     if args.command == "doctor":
-        sys.exit(_cmd_doctor(as_json=args.as_json))
+        sys.exit(_cmd_doctor(as_json=args.as_json, strict=args.strict, read_only=args.read_only))
     elif args.command == "status":
         sys.exit(_cmd_status(args.limit, args.status or None, args.cwd or None, args.workspace or None))
     elif args.command == "logs":
         sys.exit(_cmd_logs(args.task_id, args.lines))
     elif args.command == "clean":
-        sys.exit(_cmd_clean(args.days, args.keep_min, args.dry_run))
+        sys.exit(
+            _cmd_clean(
+                args.days,
+                args.keep_min,
+                args.dry_run,
+                service_logs=args.service_logs,
+                service_log_max_bytes=args.service_log_max_bytes,
+            )
+        )
     elif args.command == "install-service":
         sys.exit(_cmd_install_service(target_dir=args.target_dir or None, no_load=args.no_load))
     elif args.command == "refresh-env":

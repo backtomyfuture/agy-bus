@@ -32,7 +32,7 @@ Please understand its security boundary clearly before installing:
 
 | Version | Supported |
 | :--- | :--- |
-| `2.0.x` (current: `2.0.2`) | Yes |
+| `2.0.x` (current: `2.0.3`) | Yes |
 | `0.3.x` (`v0.3.0-legacy`) | Frozen / no security fixes |
 
 ## Reporting a Vulnerability
