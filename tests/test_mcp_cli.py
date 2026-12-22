@@ -204,19 +204,24 @@ def test_cli_worker_logging_uses_worker_prefix(capsys: pytest.CaptureFixture[str
 def test_get_task_status_exposes_log_capped_and_readable_lines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bus_dir = tmp_path / "bus"
     monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
-    task, _ = db.enqueue_command("big", str(tmp_path), bus_dir=bus_dir)
+    task, _ = db.enqueue_command("big", str(tmp_path), workspace_key=str(tmp_path), bus_dir=bus_dir)
     tid = task["task_id"]
-    db.complete_task(
-        tid,
-        "done",
-        0,
-        "summary",
-        output_lines=500,
-        log_bytes=4096,
-        log_capped=True,
-        readable_lines=80,
-        truncated=True,
-        bus_dir=bus_dir,
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None and claimed["id"] == tid
+    assert (
+        db.complete_task(
+            tid,
+            "done",
+            0,
+            "summary",
+            output_lines=500,
+            log_bytes=4096,
+            log_capped=True,
+            readable_lines=80,
+            truncated=True,
+            bus_dir=bus_dir,
+        )
+        == "committed"
     )
     status = asyncio.run(mcp_server.get_task_status(tid))
     assert status["log_capped"] is True
@@ -606,9 +611,20 @@ def test_t12_request_id_idempotency_resets_after_history_prune(
     monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
     db.init_db(bus_dir)
 
-    t1, d1 = db.enqueue_command("echo step1", str(work), request_id="job-key-1", bus_dir=bus_dir)
+    t1, d1 = db.enqueue_command(
+        "echo step1",
+        str(work),
+        request_id="job-key-1",
+        workspace_key=str(work),
+        bus_dir=bus_dir,
+    )
     assert d1 is False
-    db.complete_task(t1["task_id"], status="done", exit_code=0, summary="step1\n", bus_dir=bus_dir)
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None and claimed["id"] == t1["task_id"]
+    assert (
+        db.complete_task(t1["task_id"], status="done", exit_code=0, summary="step1\n", bus_dir=bus_dir)
+        == "committed"
+    )
 
     # While retained, replay deduplicates to t1.
     t1_dup, d1_dup = db.enqueue_command("echo step1", str(work), request_id="job-key-1", bus_dir=bus_dir)

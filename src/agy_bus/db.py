@@ -14,7 +14,24 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Literal
+
+CURRENT_SCHEMA_VERSION = 2
+_V2_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "queue_expires_at",
+    "evidence_json",
+    "request_fingerprint",
+    "workspace_key",
+    "log_capped",
+    "readable_lines",
+)
+_REQUIRED_TABLES: tuple[str, ...] = ("tasks", "workspace_quarantine")
+_REQUIRED_INDEXES: tuple[str, ...] = (
+    "idx_tasks_status_created",
+    "idx_tasks_request_id",
+    "idx_tasks_cwd_created",
+)
+CompleteTaskResult = Literal["committed", "already_committed", "conflict", "not_found"]
 
 VALID_STATUSES = ("pending", "running", "done", "failed", "cancelled", "timed_out", "interrupted")
 TERMINAL_STATUSES = ("done", "failed", "cancelled", "timed_out", "interrupted")
@@ -218,10 +235,77 @@ def _db_conn(bus_dir: str | Path | None = None) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def _migrate_schema(conn: sqlite3.Connection) -> None:
+def _current_busy_timeout_ms() -> int:
+    busy_ms = _DB_BUSY_TIMEOUT_MS.get()
+    return 10000 if busy_ms is None else max(50, int(busy_ms))
+
+
+def _ensure_wal_mode(conn: sqlite3.Connection, busy_ms: int | None = None) -> None:
+    """Ensure WAL journal mode outside any transaction, respecting the active busy_timeout budget."""
+    budget_ms = _current_busy_timeout_ms() if busy_ms is None else max(50, int(busy_ms))
+    deadline = time.monotonic() + (budget_ms / 1000.0)
+    delay = 0.01
+    while True:
+        try:
+            row = conn.execute("PRAGMA journal_mode;").fetchone()
+            if row is not None and str(row[0]).lower() == "wal":
+                return
+            conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+            return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            remaining = deadline - time.monotonic()
+            if ("locked" in msg or "busy" in msg) and remaining > 0:
+                time.sleep(min(delay, remaining))
+                delay = min(0.05, delay * 1.5)
+                continue
+            raise
+
+
+def _inspect_schema_objects(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
+    """Return (table_names, index_names) from sqlite_master using a pure read query."""
+    rows = conn.execute(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index');"
+    ).fetchall()
+    tables = {r[1] for r in rows if r[0] == "table"}
+    indexes = {r[1] for r in rows if r[0] == "index"}
+    return tables, indexes
+
+
+def _is_schema_ready_readonly(conn: sqlite3.Connection) -> bool:
+    """Verify WAL mode, user_version, tables, indexes, and v2.0 columns without taking a write lock."""
+    journal_row = conn.execute("PRAGMA journal_mode;").fetchone()
+    if journal_row is None or str(journal_row[0]).lower() != "wal":
+        return False
+    uv_row = conn.execute("PRAGMA user_version;").fetchone()
+    if uv_row is None or int(uv_row[0]) < CURRENT_SCHEMA_VERSION:
+        return False
+    tables, indexes = _inspect_schema_objects(conn)
+    if not all(t in tables for t in _REQUIRED_TABLES):
+        return False
+    if not all(idx in indexes for idx in _REQUIRED_INDEXES):
+        return False
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
+    return all(col in cols for col in _V2_REQUIRED_COLUMNS)
+
+
+def _migrate_schema(
+    conn: sqlite3.Connection,
+    *,
+    existing_cols: set[str] | None = None,
+    cancel_legacy_pending_shell: bool | None = None,
+) -> None:
     """Incrementally add missing legacy v0.3 and new v2.0 columns to existing bus.db files."""
-    existing = {row["name"] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
-    is_v03_upgrade = "queue_expires_at" not in existing
+    existing = (
+        set(existing_cols)
+        if existing_cols is not None
+        else {row["name"] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
+    )
+    should_cancel_legacy = (
+        cancel_legacy_pending_shell
+        if cancel_legacy_pending_shell is not None
+        else any(col not in existing for col in _V2_REQUIRED_COLUMNS)
+    )
     migrations = (
         # Preserved legacy v0.3 columns so historical rows remain readable
         ("model", "TEXT"),
@@ -259,7 +343,7 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         if col not in existing:
             conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type};")
 
-    if is_v03_upgrade:
+    if should_cancel_legacy:
         # Cancel leftover v0.3 pending shell tasks (which had no queue_expires_at)
         # so stale pre-upgrade commands never silently execute after upgrading to v2.0.
         now = utc_now_iso()
@@ -284,7 +368,7 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
 
 
 def init_db(bus_dir: str | Path | None = None) -> Path:
-    """Ensure private bus directories, WAL mode, schema migrations, and indexes exist."""
+    """Ensure private bus directories, WAL mode, atomic schema migrations, and indexes exist."""
     db_path = get_db_path(bus_dir)
     if db_path in _INITIALIZED_DB_PATHS and db_path.is_file():
         return db_path
@@ -300,85 +384,134 @@ def init_db(bus_dir: str | Path | None = None) -> Path:
 
         conn = connect_db(bus_dir)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS tasks (
-                    id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL DEFAULT 'shell',
-                    prompt TEXT NOT NULL,
-                    cwd TEXT NOT NULL,
-                    mode TEXT NOT NULL DEFAULT 'shell',
-                    use_sandbox INTEGER NOT NULL DEFAULT 0,
-                    conversation_id TEXT,
-                    model TEXT,
-                    effort TEXT,
-                    agent TEXT,
-                    add_dirs TEXT,
-                    json_schema TEXT,
-                    continue_latest INTEGER NOT NULL DEFAULT 0,
-                    timeout_seconds INTEGER,
-                    disable_slash_commands INTEGER NOT NULL DEFAULT 0,
-                    settings TEXT,
-                    project TEXT,
-                    remote_agent INTEGER NOT NULL DEFAULT 0,
-                    skip_permissions INTEGER NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    exit_code INTEGER,
-                    summary TEXT,
-                    log_path TEXT NOT NULL,
-                    started_at TEXT,
-                    pid INTEGER,
-                    cancel_requested INTEGER NOT NULL DEFAULT 0,
-                    git_diff_stat TEXT,
-                    token_usage TEXT,
-                    denied_actions TEXT,
-                    workspace_key TEXT,
-                    request_id TEXT,
-                    request_fingerprint TEXT,
-                    queue_expires_at TEXT,
-                    output_lines INTEGER,
-                    log_bytes INTEGER,
-                    log_capped INTEGER NOT NULL DEFAULT 0,
-                    readable_lines INTEGER,
-                    truncated INTEGER NOT NULL DEFAULT 0,
-                    evidence_json TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                """
-            )
-            _migrate_schema(conn)
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_tasks_status_created
-                ON tasks (status, created_at);
-                """
-            )
-            conn.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_request_id
-                ON tasks (request_id)
-                WHERE request_id IS NOT NULL;
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS workspace_quarantine (
-                    workspace_key TEXT PRIMARY KEY,
-                    task_id TEXT NOT NULL,
-                    pgid INTEGER NOT NULL,
-                    quarantined_at TEXT NOT NULL,
-                    reason TEXT NOT NULL
-                );
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_tasks_cwd_created
-                ON tasks (cwd, created_at DESC);
-                """
-            )
+            # Pure read-only fast path: never acquire a WAL write lock when the DB is
+            # already initialized, so concurrent readers stay non-blocking under writers.
+            if _is_schema_ready_readonly(conn):
+                pass
+            else:
+                _ensure_wal_mode(conn)
+                try:
+                    # SQLite supports transactional DDL under isolation_level=None, so
+                    # schema checks, ALTER TABLE, legacy cancellation, indexes, and
+                    # PRAGMA user_version commit or roll back atomically together.
+                    conn.execute("BEGIN IMMEDIATE;")
+                    user_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+                    tables, indexes = _inspect_schema_objects(conn)
+                    preexisting_tasks = "tasks" in tables
+                    preexisting_quarantine = "workspace_quarantine" in tables
+                    all_indexes_present = all(idx in indexes for idx in _REQUIRED_INDEXES)
+                    existing_cols: set[str] = set()
+                    if preexisting_tasks:
+                        existing_cols = {
+                            row["name"]
+                            for row in conn.execute("PRAGMA table_info(tasks);").fetchall()
+                        }
+                    all_cols_present = preexisting_tasks and all(
+                        col in existing_cols for col in _V2_REQUIRED_COLUMNS
+                    )
+                    if (
+                        user_version >= CURRENT_SCHEMA_VERSION
+                        and preexisting_tasks
+                        and preexisting_quarantine
+                        and all_indexes_present
+                        and all_cols_present
+                    ):
+                        conn.execute("COMMIT;")
+                    else:
+                        cancel_legacy_pending_shell = (
+                            preexisting_tasks
+                            and user_version < CURRENT_SCHEMA_VERSION
+                            and (not preexisting_quarantine or not all_cols_present)
+                        )
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS tasks (
+                                id TEXT PRIMARY KEY,
+                                kind TEXT NOT NULL DEFAULT 'shell',
+                                prompt TEXT NOT NULL,
+                                cwd TEXT NOT NULL,
+                                mode TEXT NOT NULL DEFAULT 'shell',
+                                use_sandbox INTEGER NOT NULL DEFAULT 0,
+                                conversation_id TEXT,
+                                model TEXT,
+                                effort TEXT,
+                                agent TEXT,
+                                add_dirs TEXT,
+                                json_schema TEXT,
+                                continue_latest INTEGER NOT NULL DEFAULT 0,
+                                timeout_seconds INTEGER,
+                                disable_slash_commands INTEGER NOT NULL DEFAULT 0,
+                                settings TEXT,
+                                project TEXT,
+                                remote_agent INTEGER NOT NULL DEFAULT 0,
+                                skip_permissions INTEGER NOT NULL DEFAULT 0,
+                                status TEXT NOT NULL DEFAULT 'pending',
+                                exit_code INTEGER,
+                                summary TEXT,
+                                log_path TEXT NOT NULL,
+                                started_at TEXT,
+                                pid INTEGER,
+                                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                                git_diff_stat TEXT,
+                                token_usage TEXT,
+                                denied_actions TEXT,
+                                workspace_key TEXT,
+                                request_id TEXT,
+                                request_fingerprint TEXT,
+                                queue_expires_at TEXT,
+                                output_lines INTEGER,
+                                log_bytes INTEGER,
+                                log_capped INTEGER NOT NULL DEFAULT 0,
+                                readable_lines INTEGER,
+                                truncated INTEGER NOT NULL DEFAULT 0,
+                                evidence_json TEXT,
+                                created_at TEXT NOT NULL,
+                                updated_at TEXT NOT NULL
+                            );
+                            """
+                        )
+                        if preexisting_tasks:
+                            _migrate_schema(
+                                conn,
+                                existing_cols=existing_cols,
+                                cancel_legacy_pending_shell=cancel_legacy_pending_shell,
+                            )
+                        conn.execute(
+                            """
+                            CREATE INDEX IF NOT EXISTS idx_tasks_status_created
+                            ON tasks (status, created_at);
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_request_id
+                            ON tasks (request_id)
+                            WHERE request_id IS NOT NULL;
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS workspace_quarantine (
+                                workspace_key TEXT PRIMARY KEY,
+                                task_id TEXT NOT NULL,
+                                pgid INTEGER NOT NULL,
+                                quarantined_at TEXT NOT NULL,
+                                reason TEXT NOT NULL
+                            );
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE INDEX IF NOT EXISTS idx_tasks_cwd_created
+                            ON tasks (cwd, created_at DESC);
+                            """
+                        )
+                        if user_version < CURRENT_SCHEMA_VERSION:
+                            conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION};")
+                        conn.execute("COMMIT;")
+                except Exception:
+                    _safe_rollback(conn)
+                    raise
         finally:
             conn.close()
 
@@ -825,6 +958,19 @@ def is_cancel_requested(task_id: str, bus_dir: str | Path | None = None) -> bool
         return bool(row["cancel_requested"]) if row is not None else False
 
 
+def _normalize_evidence_for_compare(raw: Any) -> str | None:
+    """Canonicalize evidence JSON so dict key ordering differences do not trigger false conflicts."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+        return json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def complete_task(
     task_id: str,
     status: str,
@@ -837,17 +983,20 @@ def complete_task(
     bus_dir: str | Path | None = None,
     log_capped: bool = False,
     readable_lines: int | None = None,
-) -> None:
-    """Transition a task to one of TERMINAL_STATUSES and store bounded summary/evidence metadata."""
+) -> CompleteTaskResult:
+    """Transition a running task to a terminal state idempotently without overwriting conflicts."""
     if status not in TERMINAL_STATUSES:
         raise ValueError(f"Terminal status must be one of {TERMINAL_STATUSES}, got: {status!r}")
 
     evidence_json = json.dumps(evidence, ensure_ascii=False) if evidence is not None else None
+    evidence_canonical = _normalize_evidence_for_compare(evidence_json)
+    log_capped_int = 1 if log_capped else 0
+    truncated_int = 1 if truncated else 0
     now = utc_now_iso()
     with _db_conn(bus_dir) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE tasks
                 SET status = ?,
@@ -861,7 +1010,7 @@ def complete_task(
                     evidence_json = ?,
                     pid = NULL,
                     updated_at = ?
-                WHERE id = ?;
+                WHERE id = ? AND status = 'running';
                 """,
                 (
                     status,
@@ -869,15 +1018,45 @@ def complete_task(
                     summary,
                     output_lines,
                     log_bytes,
-                    1 if log_capped else 0,
+                    log_capped_int,
                     readable_lines,
-                    1 if truncated else 0,
+                    truncated_int,
                     evidence_json,
                     now,
                     task_id,
                 ),
             )
+            result: CompleteTaskResult
+            if cur.rowcount == 1:
+                result = "committed"
+            else:
+                existing = conn.execute(
+                    """
+                    SELECT status, exit_code, summary, output_lines, log_bytes,
+                           log_capped, readable_lines, truncated, evidence_json
+                    FROM tasks
+                    WHERE id = ?;
+                    """,
+                    (task_id,),
+                ).fetchone()
+                if existing is None:
+                    result = "not_found"
+                elif (
+                    existing["status"] == status
+                    and existing["exit_code"] == exit_code
+                    and existing["summary"] == summary
+                    and existing["output_lines"] == output_lines
+                    and existing["log_bytes"] == log_bytes
+                    and int(existing["log_capped"] or 0) == log_capped_int
+                    and existing["readable_lines"] == readable_lines
+                    and int(existing["truncated"] or 0) == truncated_int
+                    and _normalize_evidence_for_compare(existing["evidence_json"]) == evidence_canonical
+                ):
+                    result = "already_committed"
+                else:
+                    result = "conflict"
             conn.execute("COMMIT;")
+            return result
         except Exception:
             _safe_rollback(conn)
             raise

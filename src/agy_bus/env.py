@@ -264,16 +264,14 @@ def parse_allowed_roots(raw: str | None) -> list[str]:
     Fails closed (raises ValueError) when AGY_ALLOWED_ROOTS is non-empty but contains
     no valid absolute directory entries, so typos never silently lift the restriction.
     """
-    if not raw or not raw.strip():
+    if raw is None or not raw.strip():
         return []
     seen: set[str] = set()
     roots: list[str] = []
-    saw_entry = False
     for item in raw.split(os.pathsep):
         cleaned = item.strip()
         if not cleaned:
             continue
-        saw_entry = True
         expanded = os.path.expanduser(cleaned)
         if not os.path.isabs(expanded):
             logger.warning("Ignoring relative AGY_ALLOWED_ROOTS entry: %r", cleaned)
@@ -282,7 +280,7 @@ def parse_allowed_roots(raw: str | None) -> list[str]:
         if real not in seen:
             seen.add(real)
             roots.append(real)
-    if saw_entry and not roots:
+    if not roots:
         raise ValueError(
             "AGY_ALLOWED_ROOTS was set but contained no valid absolute paths; refusing to run unrestricted."
         )
