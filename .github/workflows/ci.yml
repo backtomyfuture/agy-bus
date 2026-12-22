@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -14,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-latest]
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
       - name: Checkout repository
@@ -25,8 +28,50 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Check lockfile
+        run: uv lock --check
+
       - name: Sync dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --group lint
+
+      - name: Compile Python sources
+        run: uv run --frozen --group lint python -m compileall -q src tests
+
+      - name: Run ruff lint
+        run: uv run --frozen --group lint ruff check src tests
+
+      - name: Check installer syntax
+        run: bash -n install.sh
 
       - name: Run pytest
-        run: uv run pytest -v
+        run: uv run --frozen --group lint pytest -v
+
+  compat-deps:
+    name: Dependency compatibility (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: floor (mcp==1.30.0, pydantic==2.11.0)
+            mcp_spec: "mcp==1.30.0"
+            pydantic_spec: "pydantic==2.11.0"
+          - label: latest compatible range
+            mcp_spec: "mcp>=1.30.0,<2.0.0"
+            pydantic_spec: "pydantic>=2.11.0,<3.0.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install isolated compat environment and run protocol/metadata tests
+        run: |
+          uv venv --python 3.12 .venv-compat
+          uv pip install --python .venv-compat/bin/python --no-deps .
+          uv pip install --python .venv-compat/bin/python "${{ matrix.mcp_spec }}" "${{ matrix.pydantic_spec }}" "pytest>=8.0.0"
+          .venv-compat/bin/pytest -v tests/test_metadata_and_docs.py tests/test_mcp_cli.py

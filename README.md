@@ -10,7 +10,7 @@
 
 **No `agy` CLI required.**
 
-[![Version](https://img.shields.io/badge/Version-v2.0.1-0EA5E9?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.0.2-0EA5E9?style=flat-square)](./CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Stdio](https://img.shields.io/badge/MCP-Stdio%20%C2%B7%206%20Tools-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
@@ -34,12 +34,12 @@ Gemini Desktop's Task Mode excels at reading and editing local repositories nati
 | :--- | :--- | :--- | :--- |
 | **Real host `PATH`, network, SSH, Keychain** | Sandboxed / restricted | Blocked by MCP sandbox | **Full macOS host via LaunchAgent Worker** |
 | **Survives Gemini's 20s MCP timeout & reconnects** | Tied to sandbox call | Subprocess dies with MCP stdio | **Decoupled Worker + SQLite WAL recovery** |
-| **Immune to macOS `path_helper` `PATH` inversion** | N/A | Often runs `bash -lc` | **3-tier deterministic env + `/bin/bash -c`** |
+| **Avoids macOS `path_helper` `PATH` inversion via `/bin/bash -c`** | N/A | Often runs `bash -lc` | **3-tier deterministic env + `/bin/bash -c`** |
 | **Concurrent safety across Git worktrees** | None | None | **Serial per Git worktree root; parallel across roots** |
 | **Idempotent retries after disconnect** | None | None | **Optional `request_id` + payload conflict detection** |
-| **Bounded memory & huge output safety** | Truncated inline | Can OOM or deadlock pipes | **10 MiB disk cap + continuous pipe drain (zero deadlock)** |
+| **Bounded memory & huge output safety** | Truncated inline | Can OOM or deadlock pipes | **10 MiB disk cap + bounded-memory continuous pipe draining** |
 | **Token-efficient failure diagnosis** | Raw dump | Raw dump | **ANSI-cleaned evidence windows + exact `next_read` lines** |
-| **MCP schema context cost** | Built-in | Varies | **6 tools, 0 resources, ~3.9 KB `tools/list` JSON** |
+| **MCP schema context cost** | Built-in | Varies | **6 tools · 0 resources · ~4 KB `tools/list` JSON** |
 
 > [!NOTE]
 > **Why keep the `agy-bus` name if `agy` CLI is gone?**
@@ -49,11 +49,11 @@ Gemini Desktop's Task Mode excels at reading and editing local repositories nati
 
 ## Architecture
 
-<img src="assets/architecture.svg" alt="agy-bus v2.0 Architecture Diagram" width="100%" />
+<img src="assets/architecture.svg" alt="agy-bus v2.0.2 Architecture Diagram" width="100%" />
 
 ### Key Design Highlights
 
-1. **Decoupled Bridge & Single-Instance Worker** — `agy-bus-mcp` is a lightweight stdio FastMCP bridge that spawns **zero subprocesses** and only reads/writes `.agy_bus/`. A single-instance macOS `LaunchAgent` (`agy-bus-worker`, guarded by `fcntl.flock`) owns execution, process-group cleanup (`SIGTERM → SIGKILL`), and crash recovery (`interrupted` state — never silently re-runs commands with unknown side effects).
+1. **Decoupled Bridge & Single-Instance Worker** — `agy-bus-mcp` is a lightweight stdio FastMCP bridge that spawns **zero subprocesses** and only reads/writes `.agy_bus/`. A single-instance macOS `LaunchAgent` (`agy-bus-worker`, guarded by `fcntl.flock`) owns execution, POSIX process-group cleanup (`SIGTERM → SIGKILL`; does not track descendants that explicitly call `setsid` to detach), and crash recovery (`interrupted` state — never silently re-runs commands with unknown side effects).
 2. **Calibrated for Gemini Desktop's 20s Local MCP Timeout** — Empirical testing on Gemini Desktop shows Local MCP tool calls hit a hard `20.0s` `CLIENT_TIMEOUT` that terminates the stdio process. `run_host_command` defaults to `wait_seconds=15` and clamps to `AGY_MAX_WAIT_SECONDS=17` (configurable up to `120s` for other MCP clients), returning cleanly before client timeout while longer jobs continue undisturbed in the Worker.
 3. **3-Tier Deterministic Host Environment** — Commands always execute via `/bin/bash -c` (never `-lc`, avoiding macOS `/etc/profile` `path_helper` overriding Homebrew), with `stdin=DEVNULL` and standard Bash pipeline semantics (no forced `set -o pipefail`, so `... | head` stays exit `0`):
    - **L1 (Base):** Deterministic `PATH` prioritizing Apple Silicon & Intel Homebrew, `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin` ahead of `/usr/bin`; strips `BASH_ENV`, `ENV`, `CDPATH`, `PROMPT_COMMAND`.
@@ -63,6 +63,13 @@ Gemini Desktop's Task Mode excels at reading and editing local repositories nati
 ---
 
 ## Quick Start
+
+> [!IMPORTANT]
+> **Read before installing — host privileges, persistence, and trust boundary:**
+> 1. **Host user permissions:** Connected Folders do **NOT** sandbox the LaunchAgent Worker. `agy-bus-worker` inherits its launch environment and runs approved commands as your macOS user with your real `PATH`, network, SSH agent, and Keychain access.
+> 2. **Do not pass plaintext secrets/tokens in command arguments:** Commands, output, and task metadata persist in `.agy_bus/bus.db` and `.agy_bus/logs/task_*.log` (default `0700`/`0600`, retained 14 days / ≥50 newest tasks). If pre-v2.0 `0644` logs remain, `agy-bus doctor` detects them and prints a symlink-safe remediation command.
+> 3. **Shared `AGY_BUS_DIR` trust boundary:** Any local process that can write to `AGY_BUS_DIR` can enqueue commands to the Worker.
+> 4. **Honest tool annotations:** `run_host_command` is annotated `destructiveHint=true, openWorldHint=true`, and `cancel_task` is annotated `destructiveHint=true`.
 
 ### 1. Install & Start the macOS LaunchAgent Worker
 
@@ -131,64 +138,75 @@ Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool
 
 ## MCP Tools
 
-`agy-bus-mcp` exposes **6 tools and 0 resources** (~3.9 KB serialized `tools/list` payload, zero `outputSchema` bloat):
+`agy-bus-mcp` exposes **6 tools · 0 resources · ~4 KB** serialized `tools/list` payload (zero `outputSchema` bloat):
 
 | Tool | Parameters | Annotations | Purpose |
 | :--- | :--- | :--- | :--- |
-| `run_host_command` | `command`, `cwd`, `timeout_seconds=120`, `wait_seconds=-1`, `request_id=""` | `readOnly=false` | Enqueue a host command and wait briefly (`-1` → `15s`, end-to-end call budget clamped to `AGY_MAX_WAIT_SECONDS=17`). Supports `request_id` idempotency (valid while the task remains in history, default 14d / ≥50 tasks) with payload conflict detection. |
-| `get_task_status` | `task_id`, `wait_seconds=0` | `readOnly=true`, `idempotent=true` | Non-blocking async wait (`50ms → 100ms → 250ms`), returning status, `exit_code`, bounded ANSI-cleaned `summary`, `next_read`, and `hint`. |
-| `read_task_output` | `task_id`, `start_line=0`, `end_line=0`, `search=""`, `context_lines=3`, `max_chars=4000`, `cursor=""` | `readOnly=true`, `idempotent=true` | Read 1-based line ranges or literal search matches with deterministic pagination. `start_line=0` auto-jumps to the failure evidence window when truncated. |
-| `cancel_task` | `task_id` | `idempotent=true` | Immediately cancel a `pending` command or terminate a `running` process group (`SIGTERM → SIGKILL`). |
-| `list_tasks` | `limit=10`, `status=""`, `cwd=""` | `readOnly=true`, `idempotent=true` | Inspect recent tasks filtered by `status` or `cwd` (essential for post-reconnect recovery). |
-| `get_host_info` | `cwd=""`, `include_path=false` | `readOnly=true`, `idempotent=true` | Zero-subprocess diagnostic snapshot: Worker liveness, heartbeat age, version compatibility, `env_source`, `cwd_allowed`, and `shutil.which` paths (`git`, `gh`, `node`, `npm`, `python3`, `uv`). |
+| `run_host_command` | `command`, `cwd`, `timeout_seconds=120`, `wait_seconds=-1`, `request_id=""` | `readOnly=false`, `destructive=true`, `idempotent=false`, `openWorld=true` | Enqueue a host command and wait briefly (`-1` → `15s`, end-to-end call budget clamped to `AGY_MAX_WAIT_SECONDS=17`). Supports `request_id` idempotency (valid while the task remains in history, default 14d / ≥50 tasks) with payload conflict detection. |
+| `get_task_status` | `task_id`, `wait_seconds=0` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | Non-blocking async wait (`50ms → 100ms → 250ms`), returning status, `exit_code`, bounded ANSI-cleaned `summary`, `next_read`, and `hint`. |
+| `read_task_output` | `task_id`, `start_line=0`, `end_line=0`, `search=""`, `context_lines=3`, `max_chars=4000`, `cursor=""` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | Read 1-based line ranges or literal search matches with deterministic pagination (including live zero-newline `partial` reads). `start_line=0` auto-jumps to the failure evidence window when truncated. |
+| `cancel_task` | `task_id` | `readOnly=false`, `destructive=true`, `idempotent=true`, `openWorld=false` | Immediately cancel a `pending` command or terminate a `running` POSIX process group (`SIGTERM → SIGKILL`; does not cover descendants that explicitly call `setsid`). |
+| `list_tasks` | `limit=10`, `status=""`, `cwd=""` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | Inspect recent tasks filtered by `status` or `cwd` (essential for post-reconnect recovery). |
+| `get_host_info` | `cwd=""`, `include_path=false` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | Zero-subprocess diagnostic snapshot: Worker liveness, heartbeat age, version compatibility, `bus_dir`, `allow_host_commands`, `env_source`, `cwd_allowed`, and `shutil.which` paths (`git`, `gh`, `node`, `npm`, `python3`, `uv`). |
+
+**MCP `isError` contract:**
+- **Validation / pre-enqueue failures return `isError=true`:** `invalid_parameters`, pre-enqueue `db_busy`, `request_id_conflict`, `task_not_found`, `invalid_cursor`, and `log_unavailable`.
+- **Post-enqueue poll errors return `isError=false`:** payload contains `accepted=true`, `task_id`, `status="unknown"`, and `poll_error` — poll `get_task_status` with that `task_id` and do **not** re-run the command.
+- **Command outcomes return `isError=false`:** shell non-zero exits (`failed`), `timed_out`, `cancelled`, and `interrupted` are reported as task results, not MCP protocol errors.
 
 <details>
-<summary>Real structured response examples (failure evidence window, idempotency conflict, host diagnostics)</summary>
+<summary>Tool response examples (JSON text content)</summary>
 
-**1. Truncated failure with exact `next_read` evidence window (`run_host_command`)**
+**1. Truncated & capped failure with exact `next_read` evidence window (`run_host_command`, `isError=false`)**
 
 ```json
 {
   "found": true,
-  "task_id": "task_1797856857690_0907fd7a",
+  "task_id": "task_1797915523_0907fd7a",
   "status": "failed",
   "cwd": "/Users/you/project",
+  "created_at": "2026-12-22T04:58:43.119+00:00",
+  "updated_at": "2026-12-22T04:58:43.281+00:00",
   "workspace_key": "/Users/you/project",
   "exit_code": 1,
   "elapsed_seconds": 0.1,
-  "output_lines": 182,
-  "log_bytes": 4620,
+  "output_lines": 215,
+  "log_bytes": 10485760,
+  "log_capped": true,
+  "readable_lines": 170,
   "truncated": true,
-  "summary": "... 116 lines omitted ...\n120: AssertionError: expected 200 got 500\n...",
-  "next_read": { "start_line": 108, "end_line": 170 },
-  "hint": "Call read_task_output(task_id='task_1797856857690_0907fd7a', start_line=108, end_line=170)."
+  "summary": "[log capped at 10485760 bytes; 170 readable lines on disk]\nCommand exited with code 1.\n[lines 117-130]\n...\nAssertionError: expected 200 got 500\n...\n...[truncated; use read_task_output]\n...",
+  "next_read": {
+    "task_id": "task_1797915523_0907fd7a",
+    "start_line": 107,
+    "end_line": 170
+  },
+  "log_path": "/Users/you/.agy-bus/.agy_bus/logs/task_1797915523_0907fd7a.log",
+  "started_at": "2026-12-22T04:58:43.171+00:00",
+  "hint": "Call read_task_output(task_id='task_1797915523_0907fd7a', start_line=107, end_line=170)."
 }
 ```
 
-**2. `request_id` payload mismatch guard (`run_host_command`)**
+**2. `request_id` payload mismatch guard (`run_host_command`, returned with MCP `isError=true`)**
 
 ```json
 {
   "error": "request_id_conflict",
-  "existing_task_id": "task_1797856852256_4f777510",
-  "message": "request_id 'deploy-step-1' already exists with different command/cwd/timeout (existing task_id=task_1797856852256_4f777510)."
+  "existing_task_id": "task_1797856852_4f777510",
+  "message": "request_id 'deploy-step-1' already used with different command/cwd/timeout (existing task_id=task_1797856852_4f777510)"
 }
 ```
 
-**3. Live host diagnostics (`get_host_info`)**
+**3. Live host diagnostics (`get_host_info`, `isError=false`)**
 
 ```json
 {
   "worker_alive": true,
-  "bridge_version": "2.0.0",
-  "worker_version": "2.0.0",
+  "bridge_version": "2.0.2",
   "version_compatible": true,
-  "worker_pid": 57990,
-  "heartbeat_age_seconds": 4.2,
-  "shell": "/bin/zsh",
-  "env_source": "login_probe",
-  "env_degraded": false,
-  "active_tasks": 0,
+  "bus_dir": "/Users/you/.agy-bus/.agy_bus",
+  "max_wait_seconds": 17,
+  "default_wait_seconds": 15,
   "tools": {
     "git": "/opt/homebrew/bin/git",
     "gh": "/opt/homebrew/bin/gh",
@@ -196,9 +214,21 @@ Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool
     "npm": "/opt/homebrew/bin/npm",
     "python3": "/opt/homebrew/bin/python3",
     "uv": "/Users/you/.local/bin/uv"
-  }
+  },
+  "allow_host_commands": true,
+  "worker_version": "2.0.2",
+  "worker_pid": 57990,
+  "heartbeat_age_seconds": 4.2,
+  "shell": "/bin/zsh",
+  "env_source": "login_shell",
+  "env_refreshed_at": "2026-12-22T04:58:43.103+00:00",
+  "active_tasks": 0,
+  "default_task_timeout": 120,
+  "queue_ttl": 300
 }
 ```
+
+*Omitted when inactive (`false`, `0`, or empty): `degraded`, `pending_completions`, `last_persistence_error`, `env_degraded`, `env_degraded_reason`, `quarantined_workspaces`, `allowed_roots`, `allowed_roots_invalid`, `cwd_quarantined`, `tools_unknown`, `cwd_allowed_unknown`, and `path` (returned only when `include_path=true`). When `cwd` is passed, `cwd_allowed` is always returned explicitly as `true` or `false` if the Worker is alive and `allowed_roots` is valid (otherwise `cwd_allowed_unknown: true` is returned).*
 
 </details>
 
@@ -212,7 +242,8 @@ Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool
 
 - **No brittle regex blocklists:** Shell string blacklists give false security and break legitimate commands. Instead, `agy-bus` invests in explicit consent, strict file hygiene, and deterministic execution boundaries.
 - **Optional `AGY_ALLOWED_ROOTS` guardrail:** Colon-separated absolute paths verified via `os.path.realpath` + `os.path.commonpath` before spawning `/bin/bash -c` (fails closed if configured with only invalid/relative paths). Treat this as a wrong-directory guardrail, not an OS container.
-- **Private permissions & symlink/FIFO defense:** `.agy_bus/` and `logs/` enforce mode `0700`; `bus.db`, `host_state.json`, `worker.lock`, `refresh_env.request`, and task logs enforce `0600`. Log paths are derived exclusively from strict `task_id` validation (`^task_\d+_[0-9a-f]{8}$`), opened with `O_NOFOLLOW | O_NONBLOCK` + `S_ISREG` verification.
+- **Private permissions & symlink/FIFO defense:** `.agy_bus/` and `logs/` enforce mode `0700`; `bus.db`, `host_state.json`, `worker.lock`, `refresh_env.request`, `mcp_server.log`, and task logs enforce `0600`. Log paths are derived exclusively from strict `task_id` validation (`^task_\d+_[0-9a-f]{8}$`), opened with `O_NOFOLLOW | O_NONBLOCK` + `S_ISREG` verification. Pre-v2.0 `0644` task logs are flagged by `agy-bus doctor` with a symlink-safe remediation command.
+- **Shared `AGY_BUS_DIR` & persisted commands:** Any local process that can write `AGY_BUS_DIR` can enqueue commands to the Worker. Never pass plaintext secrets or tokens in command arguments—commands, output, and metadata persist in `bus.db` and `logs/task_*.log` (14 days / ≥50 tasks).
 - **Kill switch:** Set `AGY_ALLOW_HOST_COMMANDS=0` on the Worker to disable command execution without uninstalling.
 
 See [`SECURITY.md`](./SECURITY.md) for the full threat model and vulnerability reporting policy.
@@ -243,8 +274,11 @@ agy-bus worker | mcp        # Run Worker or stdio MCP server in the foreground
 | `AGY_BUS_DIR` | `<project_dir>/.agy_bus` | Runtime state directory (`bus.db`, `host_state.json`, `worker.lock`, `logs/`) |
 | `AGY_POLL_INTERVAL` | `0.5` | Max idle poll interval in seconds (adaptive `0.05 → 0.1 → 0.25 → 0.5s`) |
 | `AGY_MAX_WORKERS` | `2` | Max concurrent commands across distinct Git worktree roots |
-| `AGY_TASK_TIMEOUT` | `120` | Default per-command timeout in seconds (`1..3600`) |
+| `AGY_TASK_TIMEOUT` | `120` | Worker-side fallback timeout (integer `>= 1`s, no 3600 upper cap) used only when a task record lacks an explicit timeout. MCP `run_host_command` omitting `timeout_seconds` always uses `120s` (explicit calls validate `1..3600`s); if a v0.3 plist retains `AGY_TASK_TIMEOUT=1800`, `agy-bus doctor` emits a non-blocking hint instead of overwriting it |
 | `AGY_QUEUE_TTL` | `300` | Max queue wait before pending tasks auto-cancel |
+| `AGY_HEARTBEAT_INTERVAL` | `20.0` | Worker `host_state.json` heartbeat write interval in seconds (`>= 1.0`) |
+| `AGY_RETENTION_DAYS` | `14` | Auto-prune terminal tasks and logs older than N days (`>= 0`) |
+| `AGY_RETENTION_MIN` | `50` | Minimum newest task records always retained during auto-prune (`>= 0`) |
 | `AGY_MAX_LOG_BYTES` | `10485760` | Per-task disk log cap (10 MiB); stdout/stderr continues draining past cap |
 | `AGY_DEFAULT_WAIT_SECONDS` | `15` | Default sync wait when `wait_seconds=-1` |
 | `AGY_MAX_WAIT_SECONDS` | `17` | Max end-to-end MCP call wait budget (`15..120`; default `17s` stays below Gemini's `20s` timeout) |
@@ -264,10 +298,14 @@ agy-bus worker | mcp        # Run Worker or stdio MCP server in the foreground
 >
 > **Action required in Gemini Desktop:** Gemini Desktop persists custom Local MCP tool lists in CoreData across restarts and does not allow editing servers in place. After upgrading, **delete `agy-bus` and re-add it** in **Gemini Desktop → Settings → Connected Apps → Local MCP** with the updated **Description** above so the new 6-tool schema loads cleanly.
 
-1. **Upgrade & migrate LaunchAgent:** Run `agy-bus update` (or `agy-bus install-service`). Custom environment variables (such as `AGY_ALLOWED_ROOTS` or `AGY_TASK_TIMEOUT`) are automatically preserved while deprecated `AGY_BIN` / `AGY_ALLOW_SKIP_PERMISSIONS` keys are removed.
-2. **Historical data is safe:** Existing v0.3 `bus.db` tasks remain readable (`list_tasks`, `read_task_output`). Any leftover `pending` non-shell (`kind='agy'`) rows are safely rejected (`failed`, `exit_code: -4`) and never sent to Bash.
-3. **Remove legacy Skill (if installed):** `rm -rf ~/.gemini/skills/agy-bus-orchestrator`.
-4. **Need v0.3 `agy` CLI orchestration?** Check out the frozen legacy tag [`v0.3.0-legacy`](https://github.com/backtomyfuture/agy-bus/tree/v0.3.0-legacy).
+1. **Update source & `.venv` (stage 1):**
+   - **Git clone installs:** `git -C ~/.agy-bus pull --ff-only && uv --directory ~/.agy-bus sync` (or run `agy-bus update`).
+   - **Tarball installs / one-shot upgrade:** re-run `curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --dir ~/.agy-bus`. *(In `v2.0.2+`, `agy-bus update` explicitly fails on tarball/non-git installs and prints this installer command; older `v0.3–v2.0.1` printed `Skipping git pull` and skipped pulling source code.)*
+2. **Refresh LaunchAgent & verify (stage 2):** Run `~/.agy-bus/.venv/bin/agy-bus install-service` and verify with `agy-bus doctor`. Custom environment variables (such as `AGY_ALLOWED_ROOTS` or `AGY_TASK_TIMEOUT`) are automatically preserved while deprecated `AGY_BIN` / `AGY_ALLOW_SKIP_PERMISSIONS` keys are removed. (If a legacy plist preserves `AGY_TASK_TIMEOUT=1800`, `doctor` reports a non-blocking hint rather than silently modifying it.)
+3. **Refresh Gemini Desktop CoreData cache:** Delete and re-add `agy-bus` in **Gemini Desktop → Settings → Connected Apps → Local MCP** with the updated **Description**. *(When upgrading from `v2.0.0`/`v2.0.1` to `v2.0.2`, deleting and re-adding is likewise recommended if you want Gemini Desktop to refresh the updated `ToolAnnotations`.)*
+4. **Historical data is safe:** Existing v0.3 `bus.db` tasks remain readable (`list_tasks`, `read_task_output`). Any leftover `pending` non-shell (`kind='agy'`) rows are safely rejected (`failed`, `exit_code: -4`) and never sent to Bash; leftover `pending` v0.3 `shell` rows without `queue_expires_at` are cancelled (`exit_code: -15`) during migration.
+5. **Remove legacy Skill (if installed):** `rm -rf ~/.gemini/skills/agy-bus-orchestrator`.
+6. **Need v0.3 `agy` CLI orchestration?** Check out the frozen legacy tag [`v0.3.0-legacy`](https://github.com/backtomyfuture/agy-bus/tree/v0.3.0-legacy).
 
 ---
 
@@ -280,7 +318,7 @@ uv sync --frozen
 uv run pytest -v
 ```
 
-CI runs automatically on both `macos-latest` and `ubuntu-latest` across Python 3.11 and 3.12.
+CI runs automatically on both `macos-latest` and `ubuntu-latest` across Python 3.11, 3.12, and 3.13 (`uv lock --check`, `compileall`, `ruff check`, `bash -n install.sh`, `pytest`), plus a `compat-deps` matrix covering both the minimum dependency floor (`mcp==1.30.0`, `pydantic==2.11.0`) and the latest compatible range.
 
 - Read [`CONTRIBUTING.md`](./CONTRIBUTING.md) before opening a PR.
 - Read [`docs/workflow.md`](./docs/workflow.md) for operations, recovery, and troubleshooting.

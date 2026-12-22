@@ -1,11 +1,25 @@
 [project]
 name = "agy-bus"
-version = "2.0.1"
+version = "2.0.2"
 description = "Host Command MCP — reliable async host command runner for macOS Gemini Desktop"
 readme = "README.md"
 license = { text = "MIT" }
+authors = [{ name = "backtomyfuture" }]
 requires-python = ">=3.11"
 keywords = ["mcp", "gemini", "macos", "shell", "host-command", "task-queue", "sqlite"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: MacOS X",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: System :: Shells",
+]
 dependencies = [
     "mcp>=1.30.0,<2.0.0",
     "pydantic>=2.11.0,<3.0.0",
@@ -13,12 +27,18 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/backtomyfuture/agy-bus"
+Documentation = "https://github.com/backtomyfuture/agy-bus/blob/main/docs/workflow.md"
+Changelog = "https://github.com/backtomyfuture/agy-bus/blob/main/CHANGELOG.md"
 Repository = "https://github.com/backtomyfuture/agy-bus"
 Issues = "https://github.com/backtomyfuture/agy-bus/issues"
 
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
+]
+lint = [
+    "ruff>=0.8.0",
+    "pyyaml>=6.0.0",
 ]
 
 [project.scripts]
@@ -36,3 +56,11 @@ packages = ["src/agy_bus"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]
