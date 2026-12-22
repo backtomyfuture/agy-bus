@@ -7,11 +7,14 @@ import os
 import select
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Literal, Mapping, Sequence
 
 logger = logging.getLogger("agy_bus.env")
 
@@ -307,20 +310,91 @@ def is_cwd_allowed(cwd: str, allowed_roots: Sequence[str]) -> bool:
     return False
 
 
-_GIT_OVERRIDE_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+_GIT_OVERRIDE_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_CEILING_DIRECTORIES",
+)
 
 
-def resolve_workspace_key(cwd: str, env_path: str | None = None) -> str:
-    """Return Git worktree root for cwd (distinct per worktree), falling back to canonical cwd."""
-    canonical = os.path.realpath(os.path.expanduser(cwd.strip()))
-    if not Path(canonical).is_dir():
-        return canonical
+@dataclass(frozen=True)
+class WorkspaceProbeResult:
+    """Structured result of resolving a cwd's Git worktree root."""
+
+    workspace_key: str
+    status: Literal["git_root", "not_git", "probe_failed"]
+    reason: str | None = None
+
+
+def paths_overlap(path_a: str, path_b: str) -> bool:
+    """Return True if normalized paths are identical or one is an ancestor of the other."""
+    try:
+        a = os.path.realpath(os.path.expanduser(path_a.strip()))
+        b = os.path.realpath(os.path.expanduser(path_b.strip()))
+    except (OSError, ValueError):
+        return path_a.strip() == path_b.strip()
+    try:
+        if os.path.commonpath([a, b]) in (a, b):
+            return True
+    except ValueError:
+        return a == b
+    if sys.platform == "darwin":
+        # On case-insensitive APFS, `REPO` and `repo/sub` differ textually while sharing
+        # an ancestor inode. Walk existing ancestors of the deeper path with a step bound.
+        pa = Path(a)
+        pb = Path(b)
+        shorter, longer = (pa, pb) if len(pa.parts) <= len(pb.parts) else (pb, pa)
+        try:
+            os.stat(shorter)
+        except (OSError, ValueError):
+            return False
+        cur = longer
+        for _ in range(128):
+            try:
+                if os.path.samefile(shorter, cur):
+                    return True
+            except (OSError, ValueError):
+                pass
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+    return False
+
+
+def probe_workspace_key(cwd: str, env_path: str | None = None) -> WorkspaceProbeResult:
+    """Probe the Git worktree root for cwd and classify probe failures explicitly."""
+    raw_cwd = os.path.expanduser(cwd.strip())
+    fallback = raw_cwd
+    try:
+        canonical = os.path.realpath(raw_cwd)
+        fallback = canonical
+        try:
+            is_dir = stat.S_ISDIR(os.stat(canonical).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            is_dir = False
+    except (OSError, ValueError) as exc:
+        return WorkspaceProbeResult(
+            workspace_key=fallback,
+            status="probe_failed",
+            reason=f"cwd stat error: {exc}",
+        )
+    if not is_dir:
+        return WorkspaceProbeResult(workspace_key=canonical, status="not_git")
     git_bin = shutil.which("git", path=env_path) if env_path else shutil.which("git")
     if not git_bin:
-        return canonical
+        return WorkspaceProbeResult(
+            workspace_key=canonical,
+            status="probe_failed",
+            reason="git binary not found",
+        )
     git_env = dict(os.environ)
     for var in _GIT_OVERRIDE_VARS:
         git_env.pop(var, None)
+    git_env.pop("LANGUAGE", None)
+    git_env["LC_ALL"] = "C"
     try:
         proc = subprocess.run(
             [git_bin, "-C", canonical, "rev-parse", "--show-toplevel"],
@@ -331,12 +405,50 @@ def resolve_workspace_key(cwd: str, env_path: str | None = None) -> str:
             timeout=1.5,
             check=False,
         )
-        top = (proc.stdout or "").strip()
-        if proc.returncode == 0 and top:
-            return os.path.realpath(top)
-    except Exception:
-        pass
-    return canonical
+    except subprocess.TimeoutExpired:
+        return WorkspaceProbeResult(
+            workspace_key=canonical,
+            status="probe_failed",
+            reason="git rev-parse timed out",
+        )
+    except OSError as exc:
+        return WorkspaceProbeResult(
+            workspace_key=canonical,
+            status="probe_failed",
+            reason=f"git execution failed: {exc}",
+        )
+    except Exception as exc:
+        return WorkspaceProbeResult(
+            workspace_key=canonical,
+            status="probe_failed",
+            reason=f"git probe error: {exc}",
+        )
+
+    if proc.returncode == 0:
+        top = (proc.stdout or "").rstrip("\r\n")
+        if top:
+            return WorkspaceProbeResult(workspace_key=os.path.realpath(top), status="git_root")
+        return WorkspaceProbeResult(
+            workspace_key=canonical,
+            status="probe_failed",
+            reason="git rev-parse returned empty output",
+        )
+
+    stderr_text = (proc.stderr or "").strip()
+    if proc.returncode == 128 and "not a git repository" in stderr_text.lower():
+        return WorkspaceProbeResult(workspace_key=canonical, status="not_git")
+
+    reason = stderr_text or f"git exited with code {proc.returncode}"
+    return WorkspaceProbeResult(
+        workspace_key=canonical,
+        status="probe_failed",
+        reason=reason,
+    )
+
+
+def resolve_workspace_key(cwd: str, env_path: str | None = None) -> str:
+    """Return Git worktree root for cwd (distinct per worktree), falling back to canonical cwd."""
+    return probe_workspace_key(cwd, env_path=env_path).workspace_key
 
 
 def resolve_tools(

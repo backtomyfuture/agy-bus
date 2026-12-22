@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -250,3 +251,237 @@ def test_resolve_tools_is_pure_which(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "run", _boom)
     tools = env.resolve_tools()
     assert set(tools) == set(env.DEFAULT_DIAGNOSTIC_TOOLS)
+
+
+def test_probe_workspace_key_statuses_and_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Real git repo + subdir + linked worktree -> git_root
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    sub = repo / "sub"
+    sub.mkdir()
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "wt-b", str(wt)], check=True)
+
+    res_repo = env.probe_workspace_key(str(repo))
+    res_sub = env.probe_workspace_key(str(sub))
+    res_wt = env.probe_workspace_key(str(wt))
+    assert res_repo == env.WorkspaceProbeResult(workspace_key=os.path.realpath(repo), status="git_root")
+    assert res_sub == env.WorkspaceProbeResult(workspace_key=os.path.realpath(repo), status="git_root")
+    assert res_wt == env.WorkspaceProbeResult(workspace_key=os.path.realpath(wt), status="git_root")
+
+    # Real non-git dir (exit 128 "not a git repository") -> not_git
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    res_plain = env.probe_workspace_key(str(plain))
+    assert res_plain == env.WorkspaceProbeResult(workspace_key=os.path.realpath(plain), status="not_git")
+
+    # Nonexistent dir -> not_git (let execution report missing cwd naturally)
+    missing = tmp_path / "does-not-exist"
+    res_missing = env.probe_workspace_key(str(missing))
+    assert res_missing == env.WorkspaceProbeResult(workspace_key=os.path.realpath(missing), status="not_git")
+
+    # Missing git binary -> probe_failed
+    monkeypatch.setattr(env.shutil, "which", lambda *_a, **_kw: None)
+    res_no_git = env.probe_workspace_key(str(plain))
+    assert res_no_git.status == "probe_failed"
+    assert res_no_git.workspace_key == os.path.realpath(plain)
+    assert res_no_git.reason == "git binary not found"
+
+    # Restore real which for stubbed subprocess.run tests
+    monkeypatch.setattr(env.shutil, "which", lambda *_a, **_kw: "/usr/bin/git")
+
+    # Timeout -> probe_failed
+    def _timeout(*_a, **_kw):
+        raise subprocess.TimeoutExpired(cmd=["git"], timeout=1.5)
+
+    monkeypatch.setattr(subprocess, "run", _timeout)
+    res_to = env.probe_workspace_key(str(plain))
+    assert res_to.status == "probe_failed"
+    assert res_to.workspace_key == os.path.realpath(plain)
+    assert res_to.reason and "timed out" in res_to.reason
+
+    # Exit 128 without "not a git repository" (e.g., dubious ownership / corrupt .git) -> probe_failed
+    def _dubious(*_a, **_kw):
+        return subprocess.CompletedProcess(
+            args=["git"],
+            returncode=128,
+            stdout="",
+            stderr="fatal: detected dubious ownership in repository at '/x'\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _dubious)
+    res_dub = env.probe_workspace_key(str(plain))
+    assert res_dub.status == "probe_failed"
+    assert res_dub.workspace_key == os.path.realpath(plain)
+    assert res_dub.reason and "dubious ownership" in res_dub.reason
+
+    # Exit 128 "NOT A GIT REPOSITORY" (case-insensitive) -> not_git
+    def _not_git_upper(*_a, **_kw):
+        return subprocess.CompletedProcess(
+            args=["git"],
+            returncode=128,
+            stdout="",
+            stderr="fatal: NOT A GIT REPOSITORY (or any of the parent directories): .git\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _not_git_upper)
+    res_ng = env.probe_workspace_key(str(plain))
+    assert res_ng == env.WorkspaceProbeResult(workspace_key=os.path.realpath(plain), status="not_git")
+
+    # Exit 0 with empty stdout -> probe_failed
+    def _empty_ok(*_a, **_kw):
+        return subprocess.CompletedProcess(args=["git"], returncode=0, stdout="\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _empty_ok)
+    res_empty = env.probe_workspace_key(str(plain))
+    assert res_empty.status == "probe_failed"
+    assert res_empty.reason and "empty output" in res_empty.reason
+
+    # Exit 0 preserves trailing space in directory name via rstrip("\r\n")
+    spaced = tmp_path / "repo-space "
+    spaced.mkdir()
+
+    def _spaced_ok(*_a, **_kw):
+        return subprocess.CompletedProcess(args=["git"], returncode=0, stdout=f"{spaced}\r\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _spaced_ok)
+    res_spaced = env.probe_workspace_key(str(plain))
+    assert res_spaced == env.WorkspaceProbeResult(workspace_key=os.path.realpath(spaced), status="git_root")
+
+    # Other non-zero exit code -> probe_failed
+    def _exit_2(*_a, **_kw):
+        return subprocess.CompletedProcess(args=["git"], returncode=2, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _exit_2)
+    res_e2 = env.probe_workspace_key(str(plain))
+    assert res_e2.status == "probe_failed"
+    assert res_e2.reason == "git exited with code 2"
+
+    # OSError launching git -> probe_failed
+    def _oserr(*_a, **_kw):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(subprocess, "run", _oserr)
+    res_os = env.probe_workspace_key(str(plain))
+    assert res_os.status == "probe_failed"
+    assert res_os.reason and "permission denied" in res_os.reason
+
+
+def test_paths_overlap_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    sub = repo / "sub"
+    repo2 = tmp_path / "repo2"
+    sibling = tmp_path / "other"
+    sym = tmp_path / "repo-link"
+    sub.mkdir(parents=True)
+    repo2.mkdir()
+    sibling.mkdir()
+    sym.symlink_to(repo)
+
+    assert env.paths_overlap(str(repo), str(repo)) is True
+    assert env.paths_overlap(f"{repo}/", str(repo)) is True
+    assert env.paths_overlap(str(sym), str(sub)) is True
+    assert env.paths_overlap(str(repo), str(sub)) is True
+    assert env.paths_overlap(str(sub), str(repo)) is True
+    # Prefix trap: /repo and /repo2 must NOT overlap
+    assert env.paths_overlap(str(repo), str(repo2)) is False
+    assert env.paths_overlap(str(repo), str(sibling)) is False
+
+    # Cross-drive/invalid ValueError fallback compares canonical equality only
+    def _raise_val(_paths):
+        raise ValueError("Paths don't have the same drive")
+
+    monkeypatch.setattr(os.path, "commonpath", _raise_val)
+    assert env.paths_overlap(str(repo), str(sym)) is True
+    assert env.paths_overlap(str(repo), str(sub)) is False
+
+
+def test_probe_workspace_key_pins_c_locale_and_strips_ceiling_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H2: Non-English locales must not mask 'not a git repository', and UTF-8 Chinese paths resolve cleanly."""
+    zh_repo = tmp_path / "中文仓库"
+    zh_sub = zh_repo / "子目录"
+    zh_sub.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(zh_repo)], check=True)
+    zh_plain = tmp_path / "普通目录"
+    zh_plain.mkdir()
+
+    monkeypatch.setenv("LANG", "zh_CN.UTF-8")
+    monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
+    monkeypatch.setenv("LANGUAGE", "fr")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(zh_repo))
+
+    res_plain = env.probe_workspace_key(str(zh_plain))
+    res_repo = env.probe_workspace_key(str(zh_repo))
+    res_sub = env.probe_workspace_key(str(zh_sub))
+
+    assert res_plain == env.WorkspaceProbeResult(workspace_key=os.path.realpath(zh_plain), status="not_git")
+    assert res_repo == env.WorkspaceProbeResult(workspace_key=os.path.realpath(zh_repo), status="git_root")
+    assert res_sub == env.WorkspaceProbeResult(workspace_key=os.path.realpath(zh_repo), status="git_root")
+
+
+def test_probe_workspace_key_and_paths_overlap_handle_unstatable_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1 + Py3.14: Unstatable cwd (0000 parent / ENAMETOOLONG) returns probe_failed via os.stat, not Path.is_dir."""
+    # Even if Path.is_dir swallows OSError (Python 3.14+ behavior), probe_workspace_key must still fail closed.
+    monkeypatch.setattr(Path, "is_dir", lambda _self: False)
+
+    missing = tmp_path / "genuinely-missing"
+    res_missing = env.probe_workspace_key(str(missing))
+    assert res_missing == env.WorkspaceProbeResult(workspace_key=os.path.realpath(missing), status="not_git")
+
+    long_path = str(tmp_path / ("a" * 300))
+    res_long = env.probe_workspace_key(long_path)
+    assert res_long.status == "probe_failed"
+    assert res_long.reason and "cwd stat error" in res_long.reason
+    assert env.paths_overlap(long_path, str(tmp_path)) is True
+    assert env.paths_overlap("bad\x00a", "bad\x00b") is False
+    assert env.paths_overlap("bad\x00a", "bad\x00a") is True
+
+    if os.geteuid() != 0:
+        locked = tmp_path / "locked_parent"
+        locked.mkdir()
+        inner = locked / "inner"
+        inner.mkdir()
+        os.chmod(locked, 0o000)
+        try:
+            res_locked = env.probe_workspace_key(str(inner))
+            assert res_locked.status == "probe_failed"
+            assert res_locked.reason and "cwd stat error" in res_locked.reason
+            # paths_overlap still compares cleanly without crashing
+            assert env.paths_overlap(str(inner), str(locked)) is True
+        finally:
+            os.chmod(locked, 0o700)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="APFS case-insensitivity check is macOS-specific")
+def test_paths_overlap_apfs_case_alias(tmp_path: Path) -> None:
+    """L2: On case-insensitive APFS, REPO and repo/sub must be treated as overlapping."""
+    repo = tmp_path / "repo"
+    sub = repo / "sub"
+    sib_a = repo / "a"
+    sib_b = repo / "b"
+    sub.mkdir(parents=True)
+    sib_a.mkdir()
+    sib_b.mkdir()
+
+    repo_upper = tmp_path / "REPO"
+    if not repo_upper.exists() or not os.path.samefile(repo, repo_upper):
+        pytest.skip("filesystem is case-sensitive")
+
+    assert env.paths_overlap(str(repo_upper), str(sub)) is True
+    assert env.paths_overlap(str(repo_upper / "sub"), str(repo)) is True
+    assert env.paths_overlap(str(repo_upper / "a"), str(sib_b)) is False

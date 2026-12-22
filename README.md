@@ -146,7 +146,7 @@ Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool
 | `get_task_status` | `task_id`, `wait_seconds=0` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | Non-blocking async wait (`50ms → 100ms → 250ms`), returning status, `exit_code`, bounded ANSI-cleaned `summary`, `next_read`, and `hint`. |
 | `read_task_output` | `task_id`, `start_line=0`, `end_line=0`, `search=""`, `context_lines=3`, `max_chars=4000`, `cursor=""` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | Read 1-based line ranges or literal search matches with deterministic pagination (including live zero-newline `partial` reads). `start_line=0` auto-jumps to the failure evidence window when truncated. |
 | `cancel_task` | `task_id` | `readOnly=false`, `destructive=true`, `idempotent=true`, `openWorld=false` | Immediately cancel a `pending` command or terminate a `running` POSIX process group (`SIGTERM → SIGKILL`; does not cover descendants that explicitly call `setsid`). |
-| `list_tasks` | `limit=10`, `status=""`, `cwd=""` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | Inspect recent tasks filtered by `status` or `cwd` (essential for post-reconnect recovery). |
+| `list_tasks` | `limit=10`, `status=""`, `cwd=""`, `workspace=""` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | Inspect recent tasks filtered by `status`, exact `cwd`, or resolved `workspace_key` root (essential for post-reconnect recovery). `workspace` matches persisted `workspace_key` exactly, so unresolved `pending` tasks and legacy v0.3 rows lacking `workspace_key` do not match `workspace=...`; use `cwd=...` for exact directory matching. |
 | `get_host_info` | `cwd=""`, `include_path=false` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | Zero-subprocess diagnostic snapshot: Worker liveness, heartbeat age, version compatibility, `bus_dir`, `allow_host_commands`, `env_source`, `cwd_allowed`, and `shutil.which` paths (`git`, `gh`, `node`, `npm`, `python3`, `uv`). |
 
 **MCP `isError` contract:**
@@ -256,7 +256,7 @@ See [`SECURITY.md`](./SECURITY.md) for the full threat model and vulnerability r
 
 ```bash
 agy-bus doctor [--json]     # Health check: Python, DB perms, legacy rows, Worker, tools, plist drift
-agy-bus status [--cwd DIR]  # Show Worker liveness and recent tasks
+agy-bus status [--cwd DIR] [--workspace DIR]  # Show Worker liveness and recent tasks
 agy-bus logs [task_id]      # Tail Worker/MCP stderr logs or inspect a task log
 agy-bus install-service     # Render (preserving custom env vars) & load v2.0 LaunchAgent plist
 agy-bus refresh-env         # Trigger live Worker to re-probe whitelisted login-shell env
@@ -273,7 +273,8 @@ agy-bus worker | mcp        # Run Worker or stdio MCP server in the foreground
 | :--- | :--- | :--- |
 | `AGY_BUS_DIR` | `<project_dir>/.agy_bus` | Runtime state directory (`bus.db`, `host_state.json`, `worker.lock`, `logs/`) |
 | `AGY_POLL_INTERVAL` | `0.5` | Max idle poll interval in seconds (adaptive `0.05 → 0.1 → 0.25 → 0.5s`) |
-| `AGY_MAX_WORKERS` | `2` | Max concurrent commands across distinct Git worktree roots |
+| `AGY_MAX_WORKERS` | `2` | Max concurrent commands across distinct Git worktree roots (when Git probing fails for a task, ancestor/descendant directories serialize conservatively) |
+| `AGY_MAX_WORKSPACE_PROBES_PER_TICK` | `16` | Max unique pending `cwd` directories probed for Git worktree root per Worker poll tick (`>= 1`); remaining unique directories defer to the next short poll cycle |
 | `AGY_TASK_TIMEOUT` | `120` | Worker-side fallback timeout (integer `>= 1`s, no 3600 upper cap) used only when a task record lacks an explicit timeout. MCP `run_host_command` omitting `timeout_seconds` always uses `120s` (explicit calls validate `1..3600`s); if a v0.3 plist retains `AGY_TASK_TIMEOUT=1800`, `agy-bus doctor` emits a non-blocking hint instead of overwriting it |
 | `AGY_QUEUE_TTL` | `300` | Max queue wait before pending tasks auto-cancel |
 | `AGY_HEARTBEAT_INTERVAL` | `20.0` | Worker `host_state.json` heartbeat write interval in seconds (`>= 1.0`) |

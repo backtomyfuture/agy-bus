@@ -636,8 +636,26 @@ async def cancel_task(
     return _json_result(result, is_error=False)
 
 
-def _list_tasks_sync(limit: int, status: str, cwd: str) -> list[dict[str, Any]]:
-    tasks = db.list_tasks(limit=limit, status=status or None, cwd=cwd or None)
+def _validate_filter_path(value: str, field_name: str) -> None:
+    if not value:
+        return
+    if _has_control_chars(value):
+        raise ValueError(f"{field_name} must not contain control characters")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{field_name} must be valid UTF-8 (no lone surrogates)") from exc
+
+
+def _list_tasks_sync(limit: int, status: str, cwd: str, workspace: str = "") -> list[dict[str, Any]]:
+    _validate_filter_path(cwd, "cwd")
+    _validate_filter_path(workspace, "workspace")
+    tasks = db.list_tasks(
+        limit=limit,
+        status=status or None,
+        cwd=cwd or None,
+        workspace=workspace or None,
+    )
     overview: list[dict[str, Any]] = []
     for t in tasks:
         raw_prompt = " ".join((t.get("prompt") or "").split())
@@ -680,10 +698,11 @@ async def list_tasks(
         Field(description="Status filter."),
     ] = "",
     cwd: Annotated[str, Field(description="Directory filter.")] = "",
+    workspace: Annotated[str, Field(description="Workspace root filter.")] = "",
 ) -> CallToolResult:
-    """List recent tasks with optional status and cwd filters."""
+    """List recent tasks with optional status, cwd, and workspace filters."""
     try:
-        overview = await _run_db(_list_tasks_sync, limit, status, cwd)
+        overview = await _run_db(_list_tasks_sync, limit, status, cwd, workspace)
     except ValueError as exc:
         return _json_result({"error": "invalid_parameters", "message": str(exc)}, is_error=True)
     except sqlite3.OperationalError as exc:
