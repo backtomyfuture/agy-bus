@@ -20,7 +20,7 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import CallToolResult, TextContent
 
-from agy_bus import __version__, cli, db, mcp_server
+from agy_bus import __version__, cli, db, mcp_server, output
 from agy_bus.worker import HostCommandWorker, WorkerConfig
 
 
@@ -2550,3 +2550,672 @@ def test_list_tasks_workspace_filter_and_cli_status_workspace(
             assert captured.out == ""
             assert "Error:" in captured.err
             assert "Traceback" not in captured.err
+
+
+def test_cli_doctor_read_only_missing_healthy_legacy_and_unsafe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C7: doctor --read-only never creates files, migrates schema, or follows symlinks."""
+    import hashlib
+
+    plist_path = tmp_path / "LaunchAgents" / "com.local.agy-bus.worker.plist"
+    monkeypatch.setenv("AGY_PLIST_PATH", str(plist_path))
+
+    # 1. Missing AGY_BUS_DIR: returns 1, ok=False, ready=False, read_only=True, dir untouched.
+    missing_dir = tmp_path / "never_created_bus"
+    monkeypatch.setenv("AGY_BUS_DIR", str(missing_dir))
+    with pytest.raises(SystemExit) as exc_missing:
+        cli.main(["doctor", "--read-only", "--json"])
+    assert exc_missing.value.code == 1
+    cap_missing = capsys.readouterr()
+    assert cap_missing.err == ""
+    payload_missing = json.loads(cap_missing.out)
+    assert payload_missing["ok"] is False
+    assert payload_missing["ready"] is False
+    assert payload_missing["read_only"] is True
+    assert payload_missing["db_ok"] is False
+    assert payload_missing["db_error"] == "SQLite DB does not exist (read-only mode did not create it)"
+    assert payload_missing["issues"]
+    assert not missing_dir.exists()
+
+    with pytest.raises(SystemExit) as exc_missing_txt:
+        cli.main(["doctor", "--read-only"])
+    assert exc_missing_txt.value.code == 1
+    txt_missing = capsys.readouterr().out
+    assert "[read-only]" in txt_missing
+    assert "NOT READY" in txt_missing
+    assert "Issues" in txt_missing
+    assert "Traceback" not in txt_missing
+    assert not missing_dir.exists()
+
+    # 2. Healthy WAL DB with URL-special characters in path; live writer commit is visible (no immutable=1).
+    healthy_dir = tmp_path / "bus dir #1 %20?q=1"
+    healthy_db = db.init_db(healthy_dir)
+    writer_conn = db.connect_db(healthy_dir)
+    try:
+        db.write_host_state(
+            {
+                "worker_pid": os.getpid(),
+                "worker_version": __version__,
+                "heartbeat_at": db.utc_now_iso(),
+                "env_source": "base",
+            },
+            bus_dir=healthy_dir,
+        )
+        # Keep writer open and commit a legacy pending row in WAL without checkpointing.
+        writer_conn.execute("BEGIN IMMEDIATE;")
+        writer_conn.execute(
+            """
+            INSERT INTO tasks (id, kind, prompt, cwd, mode, use_sandbox, status, log_path, created_at, updated_at)
+            VALUES ('task_1700000099_aabbccdd', 'agy', 'old', ?, 'shell', 0, 'pending', '/tmp/x.log',
+                    '2026-01-01T00:00:00.000+00:00', '2026-01-01T00:00:00.000+00:00');
+            """,
+            (str(tmp_path),),
+        )
+        writer_conn.execute("COMMIT;")
+        before_stat = healthy_db.stat()
+        monkeypatch.setenv("AGY_BUS_DIR", str(healthy_dir))
+        assert cli._cmd_doctor(as_json=True, read_only=True) == 0
+        healthy_payload = json.loads(capsys.readouterr().out)
+        after_stat = healthy_db.stat()
+        assert after_stat.st_mtime_ns == before_stat.st_mtime_ns
+        assert after_stat.st_size == before_stat.st_size
+        assert healthy_payload["ok"] is True
+        assert healthy_payload["read_only"] is True
+        assert healthy_payload["db_ok"] is True
+        assert healthy_payload["legacy_tasks"] == {"total": 1, "pending": 1}
+        assert healthy_payload["ready"] is False
+        assert any("legacy" in item.lower() for item in healthy_payload["issues"])
+    finally:
+        writer_conn.close()
+
+    # 3. Unmigrated v0.3 DB (rollback journal, user_version=0, no workspace_quarantine/v2 cols):
+    #    never migrated, bytes & mtime completely untouched, schema issue reported.
+    v03_dir = tmp_path / "v03_bus"
+    v03_dir.mkdir()
+    v03_db = v03_dir / "bus.db"
+    conn = sqlite3.connect(str(v03_db))
+    conn.execute(
+        """
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            prompt TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO tasks VALUES ('task_1_00000001', 'legacy', ?, 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        (str(tmp_path),),
+    )
+    conn.commit()
+    conn.close()
+    v03_hash_before = hashlib.sha256(v03_db.read_bytes()).hexdigest()
+    v03_mtime_before = v03_db.stat().st_mtime_ns
+
+    monkeypatch.setenv("AGY_BUS_DIR", str(v03_dir))
+    assert cli._cmd_doctor(as_json=True, read_only=True) == 0
+    v03_payload = json.loads(capsys.readouterr().out)
+    assert v03_payload["ok"] is True
+    assert v03_payload["db_ok"] is True
+    assert v03_payload["ready"] is False
+    assert v03_payload["read_only"] is True
+    assert v03_payload["legacy_tasks"] == {"total": 1, "pending": 1}
+    assert any("schema" in item.lower() and "migrat" in item.lower() for item in v03_payload["issues"])
+    assert not (v03_dir / "logs").exists()
+    assert hashlib.sha256(v03_db.read_bytes()).hexdigest() == v03_hash_before
+    assert v03_db.stat().st_mtime_ns == v03_mtime_before
+    with sqlite3.connect(str(v03_db)) as check_conn:
+        uv = check_conn.execute("PRAGMA user_version;").fetchone()[0]
+        tables = {r[0] for r in check_conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
+    assert uv == 0
+    assert "workspace_quarantine" not in tables
+
+    # 4. Empty uninitialized DB -> clean error, no traceback.
+    empty_dir = tmp_path / "empty_db_bus"
+    empty_dir.mkdir()
+    (empty_dir / "bus.db").write_bytes(b"")
+    monkeypatch.setenv("AGY_BUS_DIR", str(empty_dir))
+    assert cli._cmd_doctor(as_json=True, read_only=True) == 1
+    empty_payload = json.loads(capsys.readouterr().out)
+    assert empty_payload["ok"] is False
+    assert empty_payload["ready"] is False
+    assert "tasks" in (empty_payload["db_error"] or "")
+
+    # 5. Symlinked bus.db and symlinked logs/ refused in read-only mode.
+    sym_db_dir = tmp_path / "sym_db_bus"
+    sym_db_dir.mkdir()
+    (sym_db_dir / "bus.db").symlink_to(v03_db)
+    monkeypatch.setenv("AGY_BUS_DIR", str(sym_db_dir))
+    assert cli._cmd_doctor(as_json=True, read_only=True) == 1
+    sym_db_payload = json.loads(capsys.readouterr().out)
+    assert sym_db_payload["ok"] is False
+    assert sym_db_payload["ready"] is False
+    assert "symlink" in (sym_db_payload["db_error"] or "").lower()
+
+    sym_logs_dir = tmp_path / "sym_logs_ro_bus"
+    sym_logs_dir.mkdir()
+    real_logs = tmp_path / "real_logs_target"
+    real_logs.mkdir()
+    (sym_logs_dir / "logs").symlink_to(real_logs)
+    monkeypatch.setenv("AGY_BUS_DIR", str(sym_logs_dir))
+    assert cli._cmd_doctor(as_json=True, read_only=True) == 1
+    sym_logs_payload = json.loads(capsys.readouterr().out)
+    assert sym_logs_payload["ok"] is False
+    assert sym_logs_payload["ready"] is False
+    assert "symlink" in (sym_logs_payload["db_error"] or "").lower()
+
+
+def test_cli_doctor_strict_readiness_model_and_non_blocking_hints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C7: doctor --strict gates exit code on ready; non-blocking hints and missing plist keep ready=True."""
+    import plistlib
+
+    bus_dir = tmp_path / "bus"
+    plist_path = tmp_path / "LaunchAgents" / "com.local.agy-bus.worker.plist"
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    monkeypatch.setenv("AGY_PLIST_PATH", str(plist_path))
+    db.init_db(bus_dir)
+
+    # 1. DB OK, Worker not started: default returns 0 (ok=True, ready=False); --strict returns 1.
+    with pytest.raises(SystemExit) as exc_default:
+        cli.main(["doctor", "--json"])
+    assert exc_default.value.code == 0
+    p_default = json.loads(capsys.readouterr().out)
+    assert p_default["ok"] is True
+    assert p_default["ready"] is False
+    assert p_default["read_only"] is False
+    assert any("not started" in i.lower() for i in p_default["issues"])
+
+    with pytest.raises(SystemExit) as exc_strict_off:
+        cli.main(["doctor", "--strict", "--json"])
+    assert exc_strict_off.value.code == 1
+    p_strict_off = json.loads(capsys.readouterr().out)
+    assert p_strict_off["ok"] is True
+    assert p_strict_off["ready"] is False
+
+    # 2. Alive, compatible, clean worker with missing plist + non-blocking hints -> READY (strict exit 0).
+    logs_dir = db.get_logs_dir(bus_dir)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    legacy_log = logs_dir / "task_1_00000001.log"
+    legacy_log.write_text("legacy\n", encoding="utf-8")
+    os.chmod(legacy_log, 0o644)
+    big_svc_log = logs_dir / "mcp_server.log"
+    big_svc_log.write_bytes(b"a" * (output.SERVICE_LOG_WARN_TOTAL_BYTES + 128))
+    os.chmod(big_svc_log, 0o600)
+
+    db.write_host_state(
+        {
+            "worker_pid": os.getpid(),
+            "worker_version": __version__,
+            "heartbeat_at": db.utc_now_iso(),
+            "env_source": "login_shell",
+        },
+        bus_dir=bus_dir,
+    )
+    assert not plist_path.exists()
+    assert cli._cmd_doctor(as_json=True, strict=True) == 0
+    p_ready = json.loads(capsys.readouterr().out)
+    assert p_ready["ok"] is True
+    assert p_ready["ready"] is True
+    assert p_ready["issues"] == []
+    assert cli._cmd_doctor(as_json=True, strict=True, read_only=True) == 0
+    assert json.loads(capsys.readouterr().out)["ready"] is True
+    assert p_ready["plist_exists"] is False
+    assert p_ready["service_logs"]["files"]["mcp_server.log"] == output.SERVICE_LOG_WARN_TOTAL_BYTES + 128
+    assert p_ready["service_logs"]["total_bytes"] == output.SERVICE_LOG_WARN_TOTAL_BYTES + 128
+    assert any("0600" in h for h in p_ready["hints"])
+    assert any("clean --service-logs --dry-run" in h for h in p_ready["hints"])
+
+    db.write_host_state({
+        "worker_pid": os.getpid(), "worker_version": __version__,
+        "heartbeat_at": db.utc_now_iso(), "allow_host_commands": False,
+    }, bus_dir=bus_dir)
+    assert cli._cmd_doctor(as_json=True, strict=True) == 1
+    disabled = json.loads(capsys.readouterr().out)
+    assert any("host commands disabled" in issue for issue in disabled["issues"])
+    db.write_host_state({
+        "worker_pid": os.getpid(), "worker_version": __version__,
+        "heartbeat_at": db.utc_now_iso(), "env_source": "login_shell",
+    }, bus_dir=bus_dir)
+
+    assert cli._cmd_doctor(as_json=False, strict=True) == 0
+    txt_ready = capsys.readouterr().out
+    assert "Readiness      : READY" in txt_ready
+    assert "Service logs   :" in txt_ready
+    assert "mcp_server.log=" in txt_ready
+
+    # Also verify legacy AGY_TASK_TIMEOUT=1800 hint does not make system unready.
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    plist_path.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "com.local.agy-bus.worker",
+                "EnvironmentVariables": {"AGY_TASK_TIMEOUT": "1800", "AGY_NOTIFY_MIN_SECONDS": "25"},
+            }
+        )
+    )
+    assert cli._cmd_doctor(as_json=True, strict=True) == 0
+    p_hint = json.loads(capsys.readouterr().out)
+    assert p_hint["ready"] is True
+    assert p_hint["issues"] == []
+    assert any("1800" in h for h in p_hint["hints"])
+
+    # 3. Version mismatch -> NOT READY (strict=1, default=0).
+    db.write_host_state(
+        {
+            "worker_pid": os.getpid(),
+            "worker_version": "1.9.9",
+            "heartbeat_at": db.utc_now_iso(),
+            "env_source": "base",
+        },
+        bus_dir=bus_dir,
+    )
+    assert cli._cmd_doctor(as_json=True, strict=False) == 0
+    capsys.readouterr()
+    assert cli._cmd_doctor(as_json=True, strict=True) == 1
+    p_ver = json.loads(capsys.readouterr().out)
+    assert p_ver["ready"] is False
+    assert any("mismatch" in i.lower() for i in p_ver["issues"])
+
+    # 4. Degraded worker -> NOT READY.
+    db.write_host_state(
+        {
+            "worker_pid": os.getpid(),
+            "worker_version": __version__,
+            "heartbeat_at": db.utc_now_iso(),
+            "env_source": "base",
+            "degraded": True,
+            "pending_completions": 3,
+            "last_persistence_error": "disk full",
+        },
+        bus_dir=bus_dir,
+    )
+    assert cli._cmd_doctor(as_json=True, strict=True) == 1
+    p_deg = json.loads(capsys.readouterr().out)
+    assert p_deg["ready"] is False
+    assert any("degraded" in i.lower() and "disk full" in i.lower() for i in p_deg["issues"])
+
+    # 5. Stale heartbeat vs invalid heartbeat wording in issues.
+    db.write_host_state(
+        {
+            "worker_pid": os.getpid(),
+            "worker_version": __version__,
+            "heartbeat_at": "2020-01-01T00:00:00.000+00:00",
+            "env_source": "base",
+        },
+        bus_dir=bus_dir,
+    )
+    assert cli._cmd_doctor(as_json=True, strict=True) == 1
+    p_stale = json.loads(capsys.readouterr().out)
+    assert any("last heartbeat" in i.lower() for i in p_stale["issues"])
+
+    db.write_host_state(
+        {
+            "worker_pid": os.getpid(),
+            "worker_version": __version__,
+            "heartbeat_at": "not-a-timestamp",
+            "env_source": "base",
+        },
+        bus_dir=bus_dir,
+    )
+    assert cli._cmd_doctor(as_json=True, strict=True) == 1
+    p_invalid_hb = json.loads(capsys.readouterr().out)
+    assert any("invalid or missing" in i.lower() for i in p_invalid_hb["issues"])
+
+    # 6. Restore healthy worker, then verify plist_drift, quarantine, and legacy pending each block readiness.
+    db.write_host_state(
+        {
+            "worker_pid": os.getpid(),
+            "worker_version": __version__,
+            "heartbeat_at": db.utc_now_iso(),
+            "env_source": "base",
+        },
+        bus_dir=bus_dir,
+    )
+    plist_path.write_text("<dict><key>AGY_BIN</key><string>/x</string></dict>", encoding="utf-8")
+    assert cli._cmd_doctor(as_json=True, strict=True) == 1
+    p_drift = json.loads(capsys.readouterr().out)
+    assert p_drift["ready"] is False
+    assert any("AGY_BIN" in i for i in p_drift["issues"])
+    plist_path.unlink()
+
+    with sqlite3.connect(str(db.get_db_path(bus_dir))) as conn:
+        conn.execute(
+            """
+            INSERT INTO workspace_quarantine (workspace_key, task_id, pgid, quarantined_at, reason)
+            VALUES (?, 'task_1_00000002', 99999, ?, 'orphan');
+            """,
+            (str(tmp_path), db.utc_now_iso()),
+        )
+        conn.commit()
+    assert cli._cmd_doctor(as_json=True, strict=True) == 1
+    p_q = json.loads(capsys.readouterr().out)
+    assert p_q["ready"] is False
+    assert any("quarantined" in i.lower() and "unlock" in i.lower() for i in p_q["issues"])
+    db.unlock_workspace(unlock_all=True, bus_dir=bus_dir)
+
+    with sqlite3.connect(str(db.get_db_path(bus_dir))) as conn:
+        conn.execute(
+            """
+            INSERT INTO tasks (id, kind, prompt, cwd, mode, use_sandbox, status, log_path, created_at, updated_at)
+            VALUES ('task_1_00000009', 'agy', 'old', ?, 'shell', 0, 'pending', '/tmp/x.log',
+                    '2026-01-01T00:00:00.000+00:00', '2026-01-01T00:00:00.000+00:00');
+            """,
+            (str(tmp_path),),
+        )
+        conn.commit()
+    assert cli._cmd_doctor(as_json=True, strict=True) == 1
+    p_leg = json.loads(capsys.readouterr().out)
+    assert p_leg["ready"] is False
+    assert any("legacy" in i.lower() and "1" in i for i in p_leg["issues"])
+
+
+def test_cli_clean_service_logs_inplace_dry_run_and_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C3: clean --service-logs truncates whitelisted logs in place preserving inode, mode 0600, and rejecting unsafe paths."""
+    bus_dir = tmp_path / "bus"
+    logs_dir = db.get_logs_dir(bus_dir)
+    logs_dir.mkdir(parents=True)
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    db.init_db(bus_dir)
+
+    # 1. Negative max_bytes fails cleanly with exit code 1.
+    with pytest.raises(SystemExit) as exc_neg:
+        cli.main(["clean", "--service-logs", "--service-log-max-bytes", "-1"])
+    assert exc_neg.value.code == 1
+    assert "--service-log-max-bytes" in capsys.readouterr().err
+    with pytest.raises(ValueError):
+        output.clean_service_logs(bus_dir, max_bytes=-1)
+
+    # 2. Populate whitelisted logs (one line-aligned, one newline-free, one trailing-newline-only) + non-whitelisted file.
+    mcp_log = logs_dir / "mcp_server.log"
+    mcp_log.write_bytes(b"line-0001\nline-0002\nline-0003\nline-0004\nline-0005\n")
+    os.chmod(mcp_log, 0o644)
+    stdout_log = logs_dir / "worker.launchd.stdout.log"
+    stdout_log.write_bytes(b"X" * 100)  # no newline -> keep exact last max_bytes
+    os.chmod(stdout_log, 0o644)
+    stderr_log = logs_dir / "worker.launchd.stderr.log"
+    stderr_log.write_bytes(b"prefix-" + b"Y" * 24 + b"\n")  # newline only at very end of tail window
+    os.chmod(stderr_log, 0o644)
+    custom_log = logs_dir / "custom_keep.log"
+    custom_log.write_bytes(b"DO_NOT_TOUCH" * 50)
+    os.chmod(custom_log, 0o644)
+
+    orig_ino_mcp = mcp_log.stat().st_ino
+    orig_mtime_mcp = mcp_log.stat().st_mtime_ns
+    orig_bytes_mcp = mcp_log.read_bytes()
+
+    # 3. --dry-run is strictly read-only: no truncation, no chmod, exact would_reclaim_bytes.
+    dry_res = output.clean_service_logs(bus_dir, max_bytes=25, dry_run=True)
+    assert dry_res["dry_run"] is True
+    assert dry_res["files_checked"] == 3
+    assert dry_res["files_cleaned"] == 3
+    assert dry_res["details"]["mcp_server.log"]["after_bytes"] == len(b"line-0004\nline-0005\n")
+    assert dry_res["details"]["worker.launchd.stdout.log"]["after_bytes"] == 25
+    assert dry_res["details"]["worker.launchd.stderr.log"]["after_bytes"] == 25
+    assert dry_res["would_reclaim_bytes"] == dry_res["freed_bytes"]
+    assert mcp_log.read_bytes() == orig_bytes_mcp
+    assert stat.S_IMODE(mcp_log.stat().st_mode) == 0o644
+    assert mcp_log.stat().st_mtime_ns == orig_mtime_mcp
+
+    with pytest.raises(SystemExit) as exc_dry:
+        cli.main(["clean", "--dry-run", "--service-logs", "--service-log-max-bytes", "25"])
+    assert exc_dry.value.code == 0
+    dry_out = capsys.readouterr().out
+    assert "[dry-run] Would truncate 3/3 service log file(s)" in dry_out
+    assert "mcp_server.log:" in dry_out
+
+    # 4. Real truncation preserves inode even while an O_APPEND writer fd is open, tightens mode to 0600.
+    with open(mcp_log, "ab") as live_fh:
+        live_res = output.clean_service_logs(bus_dir, max_bytes=25, dry_run=False)
+        assert live_res["dry_run"] is False
+        assert live_res["freed_bytes"] == dry_res["would_reclaim_bytes"]
+        assert live_res["would_reclaim_bytes"] == 0
+        assert mcp_log.stat().st_ino == orig_ino_mcp
+        assert mcp_log.read_bytes() == b"line-0004\nline-0005\n"
+        assert stdout_log.read_bytes() == b"X" * 25
+        assert stderr_log.read_bytes() == b"Y" * 24 + b"\n"
+        assert stat.S_IMODE(mcp_log.stat().st_mode) == 0o600
+        assert stat.S_IMODE(stdout_log.stat().st_mode) == 0o600
+        assert stat.S_IMODE(stderr_log.stat().st_mode) == 0o600
+        # Non-whitelisted log untouched.
+        assert custom_log.read_bytes() == b"DO_NOT_TOUCH" * 50
+        assert stat.S_IMODE(custom_log.stat().st_mode) == 0o644
+
+        live_fh.write(b"line-0006\n")
+        live_fh.flush()
+    assert mcp_log.stat().st_ino == orig_ino_mcp
+    assert mcp_log.read_bytes() == b"line-0004\nline-0005\nline-0006\n"
+
+    # 5. Small file under max_bytes still gets tightened to 0600 without being counted as cleaned.
+    os.chmod(mcp_log, 0o644)
+    tighten_res = output.clean_service_logs(bus_dir, max_bytes=1024, dry_run=False)
+    assert tighten_res["files_cleaned"] == 0
+    assert tighten_res["freed_bytes"] == 0
+    assert stat.S_IMODE(mcp_log.stat().st_mode) == 0o600
+
+    # 6. max_bytes=0 empties files while preserving inode and 0600 mode.
+    with pytest.raises(SystemExit) as exc_zero:
+        cli.main(["clean", "--service-logs", "--service-log-max-bytes", "0"])
+    assert exc_zero.value.code == 0
+    zero_out = capsys.readouterr().out
+    assert "Truncated 3/3 service log file(s)" in zero_out
+    assert mcp_log.stat().st_ino == orig_ino_mcp
+    assert mcp_log.read_bytes() == b""
+    assert stdout_log.read_bytes() == b""
+    assert stderr_log.read_bytes() == b""
+    assert stat.S_IMODE(mcp_log.stat().st_mode) == 0o600
+
+    # 7. Symlink and FIFO service logs are skipped without following or blocking; target stays untouched.
+    victim = tmp_path / "victim.log"
+    victim.write_bytes(b"KEEP_VICTIM_INTACT\n" * 10)
+    os.chmod(victim, 0o644)
+    mcp_log.unlink()
+    mcp_log.symlink_to(victim)
+    stdout_log.unlink()
+    os.mkfifo(stdout_log)
+
+    inspect_unsafe = output.inspect_service_logs(bus_dir)
+    assert set(inspect_unsafe["skipped_unsafe"]) == {"mcp_server.log", "worker.launchd.stdout.log"}
+    assert "worker.launchd.stderr.log" in inspect_unsafe["files"]
+
+    t0 = time.monotonic()
+    with pytest.raises(SystemExit) as exc_unsafe:
+        cli.main(["clean", "--service-logs", "--service-log-max-bytes", "0"])
+    assert time.monotonic() - t0 < 1.0
+    assert exc_unsafe.value.code == 0
+    unsafe_cap = capsys.readouterr()
+    assert "skipped unsafe" in unsafe_cap.err.lower()
+    assert "mcp_server.log" in unsafe_cap.err
+    assert "worker.launchd.stdout.log" in unsafe_cap.err
+    assert victim.read_bytes() == b"KEEP_VICTIM_INTACT\n" * 10
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+
+    # 8. Symlinked logs/ directory causes clean --service-logs to fail cleanly with exit code 1.
+    sym_bus = tmp_path / "sym_logs_clean_bus"
+    sym_bus.mkdir()
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (sym_bus / "logs").symlink_to(outside)
+    monkeypatch.setenv("AGY_BUS_DIR", str(sym_bus))
+    with pytest.raises(SystemExit) as exc_symdir:
+        cli.main(["clean", "--service-logs"])
+    assert exc_symdir.value.code == 1
+    assert "symlink" in capsys.readouterr().err.lower()
+    inspect_symdir = output.inspect_service_logs(sym_bus)
+    assert inspect_symdir["logs_dir_unsafe"] is True
+    assert inspect_symdir["total_bytes"] == 0
+
+
+def test_service_log_cleanup_rejects_hardlinks_and_short_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    victim = tmp_path / "important"
+    victim.write_bytes(b"important data" * 10)
+    log = logs / "mcp_server.log"
+    os.link(victim, log)
+    result = output.clean_service_logs(tmp_path, max_bytes=0)
+    assert "mcp_server.log" in result["skipped_unsafe"]
+    assert victim.read_bytes() == b"important data" * 10
+    log.unlink()
+    log.write_bytes(b"0123456789" * 10)
+    original = log.read_bytes()
+    monkeypatch.setattr(output, "_pread_all", lambda *_: b"")
+    result = output.clean_service_logs(tmp_path, max_bytes=10)
+    assert "changed while reading" in result["errors"]["mcp_server.log"]
+    assert log.read_bytes() == original
+
+
+def test_clean_dry_run_does_not_create_or_migrate_db(tmp_path: Path) -> None:
+    missing = tmp_path / "missing"
+    assert db.prune_tasks(dry_run=True, bus_dir=missing)["deleted_tasks"] == 0
+    assert not missing.exists()
+    bus = tmp_path / "old"
+    bus.mkdir()
+    path = bus / "bus.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE tasks (id TEXT, status TEXT, created_at TEXT, updated_at TEXT, log_path TEXT)")
+    conn.execute("INSERT INTO tasks VALUES ('old', 'pending', '2000', '2000', '')")
+    conn.commit()
+    conn.close()
+    before = path.read_bytes()
+    db.prune_tasks(dry_run=True, bus_dir=bus)
+    assert path.read_bytes() == before
+    assert {p.name for p in bus.iterdir()} == {"bus.db"}
+    conn = sqlite3.connect(path)
+    assert conn.execute("SELECT status FROM tasks").fetchone() == ("pending",)
+    assert conn.execute("PRAGMA user_version").fetchone() == (0,)
+    conn.close()
+
+
+def test_readonly_snapshot_reads_wal_without_modifying_source(tmp_path: Path) -> None:
+    bus = tmp_path / "wal"
+    db.init_db(bus)
+    conn = sqlite3.connect(bus / "bus.db")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn.execute("CREATE TABLE snapshot_marker (value TEXT)")
+    conn.execute("INSERT INTO snapshot_marker VALUES ('committed')")
+    conn.commit()
+    before = {p.name: p.read_bytes() for p in bus.iterdir() if p.is_file()}
+    snap = db.connect_db_readonly(bus)
+    try:
+        assert snap.execute("SELECT value FROM snapshot_marker").fetchone()[0] == "committed"
+    finally:
+        snap.close()
+    after = {p.name: p.read_bytes() for p in bus.iterdir() if p.is_file()}
+    assert before == after
+    conn.close()
+
+
+def test_service_log_tail_preserves_complete_first_line(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    log = logs / "mcp_server.log"
+    log.write_bytes(b"line-0001\nline-0002\nline-0003\n")
+    output.clean_service_logs(tmp_path, max_bytes=20)
+    assert log.read_bytes() == b"line-0002\nline-0003\n"
+
+
+def test_readonly_rejects_rollback_journal(tmp_path: Path) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    (bus / "bus.db-journal").write_bytes(b"active journal")
+    with pytest.raises(sqlite3.OperationalError, match="rollback journal"):
+        db.connect_db_readonly(bus)
+
+
+def test_service_cleanup_reports_partial_failure_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    logs = bus / "logs"
+    for name in output.SERVICE_LOG_FILENAMES:
+        (logs / name).write_bytes(b"x" * 100)
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus))
+    original = output._compute_service_log_tail
+    count = 0
+
+    def interrupted(fd: int, before_bytes: int, max_bytes: int) -> bytes:
+        nonlocal count
+        count += 1
+        if count == 2:
+            raise OSError("file changed")
+        return original(fd, before_bytes, max_bytes)
+
+    monkeypatch.setattr(output, "_compute_service_log_tail", interrupted)
+    assert cli._cmd_clean(14, 50, False, service_logs=True, service_log_max_bytes=10) == 1
+    messages = capsys.readouterr()
+    assert "Truncated 2/3" in messages.out
+    assert "file changed" in messages.err
+    assert "Pruned" in messages.out
+    assert (logs / output.SERVICE_LOG_FILENAMES[0]).stat().st_size == 10
+    assert (logs / output.SERVICE_LOG_FILENAMES[1]).stat().st_size == 100
+    assert (logs / output.SERVICE_LOG_FILENAMES[2]).stat().st_size == 10
+
+
+def test_readonly_snapshot_retries_when_wal_disappears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    source = bus / "bus.db"
+    writer = sqlite3.connect(source)
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.execute("CREATE TABLE wal_race (value TEXT)")
+    writer.execute("INSERT INTO wal_race VALUES ('committed')")
+    writer.commit()
+    assert (bus / "bus.db-wal").exists()
+    original_copy = db.shutil.copyfile
+    closed = False
+
+    def copy_and_checkpoint(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal closed
+        result = original_copy(src, dst, *args, **kwargs)
+        if Path(src) == source and not closed:
+            writer.close()
+            assert not (bus / "bus.db-wal").exists()
+            closed = True
+        return result
+
+    monkeypatch.setattr(db.shutil, "copyfile", copy_and_checkpoint)
+    snapshot = db.connect_db_readonly(bus)
+    try:
+        assert snapshot.execute("SELECT value FROM wal_race").fetchone()[0] == "committed"
+    finally:
+        snapshot.close()
+    assert closed
+
+
+def test_doctor_preserves_worker_status_when_readonly_snapshot_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    bus = tmp_path / "bus"
+    db.init_db(bus)
+    db.write_host_state({
+        "worker_pid": os.getpid(), "worker_version": __version__,
+        "heartbeat_at": db.utc_now_iso(), "allow_host_commands": True,
+    }, bus_dir=bus)
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus))
+
+    def fail_snapshot(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError("SQLite files changed while taking a read-only snapshot; retry")
+
+    monkeypatch.setattr(db, "inspect_db_readonly", fail_snapshot)
+    assert cli._cmd_doctor(as_json=True, strict=True, read_only=True) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["worker_alive"] is True
+    assert not any("not started" in issue for issue in result["issues"])
+    assert any("retry" in issue for issue in result["issues"])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+import fcntl
 import os
 import re
 import stat
@@ -16,6 +17,13 @@ from typing import Any, BinaryIO, Iterator
 from agy_bus import db
 
 DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024
+SERVICE_LOG_FILENAMES: tuple[str, ...] = (
+    "mcp_server.log",
+    "worker.launchd.stdout.log",
+    "worker.launchd.stderr.log",
+)
+DEFAULT_SERVICE_LOG_MAX_BYTES = 512 * 1024
+SERVICE_LOG_WARN_TOTAL_BYTES = 5 * 1024 * 1024
 MAX_LINE_PARSE_BYTES = 16 * 1024
 SUCCESS_SUMMARY_CHARS = 1500
 FAILURE_SUMMARY_CHARS = 3800
@@ -719,6 +727,252 @@ def open_regular_log_readonly(
         if not stat.S_ISREG(info.st_mode):
             raise OSError(f"Refusing non-regular log file: {path}")
         yield fh, info
+
+
+def _pread_all(fd: int, offset: int, length: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = length
+    pos = offset
+    while remaining > 0:
+        chunk = os.pread(fd, remaining, pos)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        pos += len(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _pwrite_all(fd: int, offset: int, data: bytes) -> None:
+    view = memoryview(data)
+    written_total = 0
+    total = len(view)
+    while written_total < total:
+        written = os.pwrite(fd, view[written_total:], offset + written_total)
+        if written <= 0:
+            raise OSError("Short write (0 bytes written) while truncating service log")
+        written_total += written
+
+
+def inspect_service_logs(bus_dir: Path) -> dict[str, Any]:
+    """Read-only size audit of whitelisted MCP/LaunchAgent service logs without following symlinks."""
+    try:
+        logs_dir = db.get_logs_dir(bus_dir)
+    except (OSError, RuntimeError):
+        return {
+            "logs_dir_unsafe": True,
+            "logs_dir_exists": False,
+            "files": {},
+            "total_bytes": 0,
+            "skipped_unsafe": [],
+        }
+
+    try:
+        dir_st = os.lstat(logs_dir)
+    except FileNotFoundError:
+        return {
+            "logs_dir_unsafe": False,
+            "logs_dir_exists": False,
+            "files": {},
+            "total_bytes": 0,
+            "skipped_unsafe": [],
+        }
+    except OSError:
+        return {
+            "logs_dir_unsafe": True,
+            "logs_dir_exists": False,
+            "files": {},
+            "total_bytes": 0,
+            "skipped_unsafe": [],
+        }
+
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        return {
+            "logs_dir_unsafe": True,
+            "logs_dir_exists": True,
+            "files": {},
+            "total_bytes": 0,
+            "skipped_unsafe": [],
+        }
+
+    files: dict[str, int] = {}
+    skipped_unsafe: list[str] = []
+    total_bytes = 0
+    for fname in SERVICE_LOG_FILENAMES:
+        fpath = logs_dir / fname
+        try:
+            st = os.lstat(fpath)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            skipped_unsafe.append(fname)
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            skipped_unsafe.append(fname)
+            continue
+        size = int(st.st_size)
+        files[fname] = size
+        total_bytes += size
+
+    return {
+        "logs_dir_unsafe": False,
+        "logs_dir_exists": True,
+        "files": files,
+        "total_bytes": total_bytes,
+        "skipped_unsafe": skipped_unsafe,
+    }
+
+
+def _compute_service_log_tail(fd: int, before_bytes: int, max_bytes: int) -> bytes:
+    offset = before_bytes - max_bytes
+    tail = _pread_all(fd, offset, max_bytes)
+    if len(tail) != max_bytes:
+        raise OSError("Service log changed while reading; retry")
+    if offset > 0 and os.pread(fd, 1, offset - 1) == b"\n":
+        return tail
+    nl_idx = tail.find(b"\n")
+    if nl_idx >= 0 and nl_idx + 1 < len(tail):
+        return tail[nl_idx + 1 :]
+    return tail
+
+
+def clean_service_logs(
+    bus_dir: Path,
+    *,
+    max_bytes: int = DEFAULT_SERVICE_LOG_MAX_BYTES,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely inspect or truncate whitelisted service logs in place (preserving inodes, never unlinking)."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError(f"max_bytes must be a non-negative integer, got: {max_bytes!r}")
+
+    logs_dir = db.get_logs_dir(bus_dir)
+    try:
+        dir_st = os.lstat(logs_dir)
+    except FileNotFoundError:
+        return {
+            "files_checked": 0,
+            "files_cleaned": 0,
+            "freed_bytes": 0,
+            "would_reclaim_bytes": 0,
+            "skipped_unsafe": [],
+            "errors": {},
+            "max_bytes": max_bytes,
+            "dry_run": bool(dry_run),
+            "details": {},
+        }
+    if stat.S_ISLNK(dir_st.st_mode):
+        raise OSError(f"Refusing symlinked logs directory: {logs_dir}")
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise OSError(f"Logs path is not a directory: {logs_dir}")
+
+    dir_fd = os.open(str(logs_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fdir_st = os.fstat(dir_fd)
+        if (fdir_st.st_dev, fdir_st.st_ino) != (dir_st.st_dev, dir_st.st_ino):
+            raise OSError(f"Logs directory changed while opening: {logs_dir}")
+
+        files_checked = 0
+        files_cleaned = 0
+        total_freed = 0
+        skipped_unsafe: list[str] = []
+        details: dict[str, dict[str, int]] = {}
+        errors: dict[str, str] = {}
+        open_flags = (os.O_RDONLY if dry_run else os.O_RDWR) | os.O_NOFOLLOW | os.O_NONBLOCK
+
+        for fname in SERVICE_LOG_FILENAMES:
+            try:
+                lst = os.lstat(fname, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                skipped_unsafe.append(fname)
+                continue
+            if not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1:
+                skipped_unsafe.append(fname)
+                continue
+
+            try:
+                fd = os.open(fname, open_flags, dir_fd=dir_fd)
+            except OSError:
+                skipped_unsafe.append(fname)
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX)
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+                    skipped_unsafe.append(fname)
+                    continue
+                cur_dir_st = os.lstat(logs_dir)
+                if stat.S_ISLNK(cur_dir_st.st_mode) or (cur_dir_st.st_dev, cur_dir_st.st_ino) != (
+                    fdir_st.st_dev,
+                    fdir_st.st_ino,
+                ):
+                    raise OSError(f"Logs directory changed during service log maintenance: {logs_dir}")
+                cur_lst = os.lstat(fname, dir_fd=dir_fd)
+                if not stat.S_ISREG(cur_lst.st_mode) or (cur_lst.st_dev, cur_lst.st_ino) != (
+                    fst.st_dev,
+                    fst.st_ino,
+                ):
+                    skipped_unsafe.append(fname)
+                    continue
+
+                if dry_run and not os.access(fname, os.W_OK, dir_fd=dir_fd, follow_symlinks=False):
+                    skipped_unsafe.append(fname)
+                    continue
+                before_bytes = int(fst.st_size)
+                files_checked += 1
+
+                if max_bytes == 0:
+                    after_bytes = 0
+                    if not dry_run:
+                        if stat.S_IMODE(fst.st_mode) != 0o600:
+                            os.fchmod(fd, 0o600)
+                        if before_bytes > 0:
+                            os.ftruncate(fd, 0)
+                elif before_bytes > max_bytes:
+                    kept = _compute_service_log_tail(fd, before_bytes, max_bytes)
+                    after_bytes = len(kept)
+                    if not dry_run:
+                        if stat.S_IMODE(fst.st_mode) != 0o600:
+                            os.fchmod(fd, 0o600)
+                        current = os.fstat(fd)
+                        if current.st_size != before_bytes or current.st_mtime_ns != fst.st_mtime_ns:
+                            raise OSError("Service log changed during cleanup; retry")
+                        _pwrite_all(fd, 0, kept)
+                        os.ftruncate(fd, len(kept))
+                else:
+                    after_bytes = before_bytes
+                    if not dry_run and stat.S_IMODE(fst.st_mode) != 0o600:
+                        os.fchmod(fd, 0o600)
+
+                freed = max(0, before_bytes - after_bytes)
+                if freed > 0:
+                    files_cleaned += 1
+                    total_freed += freed
+                details[fname] = {
+                    "before_bytes": before_bytes,
+                    "after_bytes": after_bytes,
+                    "freed_bytes": freed,
+                }
+            except OSError as exc:
+                errors[fname] = str(exc)
+            finally:
+                os.close(fd)
+
+        return {
+            "files_checked": files_checked,
+            "files_cleaned": files_cleaned,
+            "freed_bytes": total_freed,
+            "would_reclaim_bytes": total_freed if dry_run else 0,
+            "skipped_unsafe": skipped_unsafe,
+            "errors": errors,
+            "max_bytes": max_bytes,
+            "dry_run": bool(dry_run),
+            "details": details,
+        }
+    finally:
+        os.close(dir_fd)
 
 
 _MODE_TO_CODE = {

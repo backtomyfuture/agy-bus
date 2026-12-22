@@ -4,6 +4,24 @@ All notable changes to `agy-bus` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.3] - 2026-12-22
+
+### Added
+
+- **Doctor readiness model, `--strict`, and `--read-only` (`src/agy_bus/db.py`, `src/agy_bus/cli.py`):** Added `connect_db_readonly()` (strict regular-file check, symlink refusal on `bus.db`/`logs/`, a temporary SQLite DB/WAL snapshot with `PRAGMA query_only = ON`, no bus directory/DB creation or `chmod`) and `inspect_db_readonly()` (verifies `tasks` and `workspace_quarantine` via `sqlite_master` so unmigrated v0.3 DBs report `schema_ready=false` without triggering migrations). Added `ready`, `issues`, `read_only`, and `service_logs` fields to `agy-bus doctor --json` plus `Readiness` / `Issues` / `Service logs` lines in text output. Non-blocking `hints` (legacy `AGY_TASK_TIMEOUT=1800`, non-`0600` task logs, service logs > 5 MiB) never mark the system unready. Added `--strict` (exit `0 if ready else 1`, while keeping default exit `0 if db_ok else 1` and `"ok": bool(db_ok)` backward-compatible) and `--read-only` (no bus directory writes; uses temporary snapshot files, clean `db_ok=false` when DB is absent).
+- **In-place service log audit & maintenance (`src/agy_bus/output.py`, `src/agy_bus/cli.py`):** Added `inspect_service_logs()` and `clean_service_logs()` restricted to the fixed whitelist `mcp_server.log`, `worker.launchd.stdout.log`, and `worker.launchd.stderr.log`. Refuses symlinked `logs/` and skips symlink/hard-link/FIFO entries without blocking; `--dry-run` is strictly read-only (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`) and reports exact `would_reclaim_bytes`; non-dry-run opens via `dir_fd` + `O_NOFOLLOW | O_NONBLOCK` + `S_ISREG` race checks, tightens permissions to `0600` via `os.fchmod`, and truncates **in place** using `os.pwrite` + `os.ftruncate` (preserving the inode, never `unlink`/`rename`; stop all writers before truncation because they do not share the cleanup lock), aligning kept tails to line boundaries (default `512 KiB`; `0` truncates to empty). Integrated into `agy-bus doctor` (`service_logs` + non-blocking > `5 MiB` hint) and `agy-bus clean --service-logs [--service-log-max-bytes N]`.
+- **Explicit `workspace` filtering (`src/agy_bus/db.py`, `src/agy_bus/mcp_server.py`, `src/agy_bus/cli.py`):** Added `list_tasks(workspace=...)` and `agy-bus status --workspace DIR` matching persisted `workspace_key` exactly while preserving exact `cwd` matching (unresolved pending tasks and legacy v0.3 rows lacking `workspace_key` do not match `workspace=...`). Added control-character and lone UTF-16 surrogate validation for CLI `--cwd` / `--workspace` flags and MCP `list_tasks`.
+
+### Fixed
+
+- **Conservative Git probe mutex & per-tick probe budget (`src/agy_bus/env.py`, `src/agy_bus/worker.py`, `src/agy_bus/db.py`):** Added structured `WorkspaceProbeResult` (`git_root` / `not_git` / `probe_failed`) pinning `LC_ALL=C` and clearing `LANGUAGE`/`GIT_CEILING_DIRECTORIES` so locale overrides cannot mask `"not a git repository"`. When probing fails (missing `git`, timeout, dubious ownership, unexpected exit, or unstatable `cwd`), the Worker logs a warning, falls back to canonical `cwd` to prevent starvation, and conservatively serializes overlapping ancestor/descendant busy or quarantined workspaces while unrelated repos remain parallel. Added `AGY_MAX_WORKSPACE_PROBES_PER_TICK` (default `16`, `>= 1`) per-tick unique `cwd` probe budget with in-tick caching, `reset_pending_workspace_keys()` on Worker startup to re-probe stale pending tasks, and quarantine entry probing refreshed after `agy-bus refresh-env`.
+
+### Documentation
+
+- **Version bump to `2.0.3` & docs sync (`pyproject.toml`, `uv.lock`, `server.json`, `README.md`, `README.zh-CN.md`, `docs/workflow.md`, `SECURITY.md`, `assets/architecture.svg`, `tests/test_metadata_and_docs.py`):** Updated version references to `2.0.3` (keeping `server.json` free of PyPI `packages`, deferred to `v2.1.0`) and documented `doctor --strict --read-only`, `clean --service-logs`, conservative Git probing, and `list_tasks(workspace=...)`.
+
+---
+
 ## [2.0.2] - 2026-12-22
 
 ### Fixed

@@ -10,7 +10,7 @@
 
 **无需安装 `agy` CLI。**
 
-[![Version](https://img.shields.io/badge/Version-v2.0.2-0EA5E9?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.0.3-0EA5E9?style=flat-square)](./CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Stdio](https://img.shields.io/badge/MCP-Stdio%20%C2%B7%206%20Tools-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
@@ -49,7 +49,7 @@ Gemini Desktop 的 Task 模式非常擅长原生读写本地代码，也能与�
 
 ## 系统架构
 
-<img src="assets/architecture.svg" alt="agy-bus v2.0.2 系统架构图" width="100%" />
+<img src="assets/architecture.svg" alt="agy-bus v2.0.3 系统架构图" width="100%" />
 
 ### 核心工程设计
 
@@ -202,7 +202,7 @@ agy-bus doctor
 ```json
 {
   "worker_alive": true,
-  "bridge_version": "2.0.2",
+  "bridge_version": "2.0.3",
   "version_compatible": true,
   "bus_dir": "/Users/you/.agy-bus/.agy_bus",
   "max_wait_seconds": 17,
@@ -216,7 +216,7 @@ agy-bus doctor
     "uv": "/Users/you/.local/bin/uv"
   },
   "allow_host_commands": true,
-  "worker_version": "2.0.2",
+  "worker_version": "2.0.3",
   "worker_pid": 57990,
   "heartbeat_age_seconds": 4.2,
   "shell": "/bin/zsh",
@@ -255,7 +255,7 @@ agy-bus doctor
 ### CLI 常用命令
 
 ```bash
-agy-bus doctor [--json]     # 全面体检：Python、库权限、遗留任务、Worker 存活、工具路径、plist 漂移
+agy-bus doctor [--json] [--strict] [--read-only]  # 就绪检查：Python、库权限、遗留任务、Worker、工具、服务日志、plist 漂移
 agy-bus status [--cwd DIR] [--workspace DIR]  # 查看 Worker 状态与最近任务
 agy-bus logs [task_id]      # 跟踪 Worker/MCP 日志或查看指定任务日志
 agy-bus install-service     # 渲染（自动保留用户自定义环境变量）并加载 v2.0 LaunchAgent plist
@@ -263,9 +263,11 @@ agy-bus refresh-env         # 通知运行中的 Worker 重新探测白名单登
 agy-bus unlock [DIR|--all]  # 确认孤儿进程退出/无害后手动解除工作区隔离
 agy-bus restart             # 重载 LaunchAgent Worker
 agy-bus update              # 拉取代码、同步依赖、检查遗留状态并刷新 LaunchAgent
-agy-bus clean [--dry-run]   # 清理历史终态任务与日志（默认保留 14 天且至少 50 条）
+agy-bus clean [--dry-run] [--service-logs] [--service-log-max-bytes N]  # 清理历史终态任务并原地截断服务日志
 agy-bus worker | mcp        # 前台运行 Worker 或 stdio MCP 服务
 ```
+
+> 截断服务日志前请停止所有日志写入进程，否则并发写入可能丢失；可先使用 `--dry-run` 预览。
 
 ### 环境变量参考
 

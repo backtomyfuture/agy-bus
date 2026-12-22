@@ -6,8 +6,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import threading
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -15,6 +18,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Literal
+from urllib.parse import quote as url_quote
 
 from agy_bus.env import paths_overlap
 
@@ -218,6 +222,145 @@ def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+class _SnapshotConnection(sqlite3.Connection):
+    source_journal_mode: str
+
+
+def connect_db_readonly(bus_dir: str | Path | None = None) -> sqlite3.Connection:
+    """Open an existing bus.db strictly read-only without creating dirs, migrating schema, or chmodding."""
+    base = get_bus_dir(bus_dir)
+    try:
+        base_st = os.stat(base)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Bus directory does not exist: {base}") from exc
+    if not stat.S_ISDIR(base_st.st_mode):
+        raise OSError(f"Bus path is not a directory: {base}")
+
+    logs_dir = base / "logs"
+    try:
+        logs_st = os.lstat(logs_dir)
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(logs_st.st_mode):
+            raise OSError(f"Refusing symlinked logs directory: {logs_dir}")
+
+    db_path = base / "bus.db"
+    try:
+        db_st = os.lstat(db_path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"SQLite DB does not exist: {db_path}") from exc
+    if stat.S_ISLNK(db_st.st_mode):
+        raise OSError(f"Refusing symlinked SQLite DB: {db_path}")
+    if not stat.S_ISREG(db_st.st_mode):
+        raise OSError(f"SQLite DB is not a regular file: {db_path}")
+
+    # SQLite may create or modify WAL shared-memory files even in mode=ro.
+    # Inspect a stable copy instead, and fail rather than use a changing snapshot.
+    wal_path = Path(str(db_path) + "-wal")
+    journal_path = Path(str(db_path) + "-journal")
+    def signature(path: Path) -> tuple[int, int, int, int, int] | None:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"Refusing non-regular SQLite file: {path}")
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    with tempfile.TemporaryDirectory(prefix="agy-bus-readonly-") as temp_dir:
+        snapshot = Path(temp_dir) / "bus.db"
+        for attempt in range(8):
+            if attempt:
+                time.sleep(min(attempt * 0.01, 0.05))
+            before = (signature(db_path), signature(wal_path), signature(journal_path))
+            if before[2] is not None and before[2][2] > 0:
+                raise sqlite3.OperationalError("Cannot inspect database with an active rollback journal")
+            if before[0] is None:
+                raise FileNotFoundError(f"SQLite DB does not exist: {db_path}")
+            try:
+                shutil.copyfile(db_path, snapshot)
+                snapshot_wal = Path(str(snapshot) + "-wal")
+                if before[1] is not None:
+                    shutil.copyfile(wal_path, snapshot_wal)
+                else:
+                    snapshot_wal.unlink(missing_ok=True)
+            except FileNotFoundError:
+                # A checkpoint can remove the WAL between stat and copy. Retry;
+                # never interpret that race as an absent bus database.
+                continue
+            if before == (signature(db_path), signature(wal_path), signature(journal_path)):
+                break
+        else:
+            raise OSError("SQLite files changed while taking a read-only snapshot; retry")
+        uri = f"file:{url_quote(str(snapshot), safe='/')}?mode=ro"
+        disk_conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+        memory_conn = sqlite3.connect(":memory:", isolation_level=None, factory=_SnapshotConnection)
+        try:
+            memory_conn.source_journal_mode = str(disk_conn.execute("PRAGMA journal_mode").fetchone()[0])
+            disk_conn.backup(memory_conn)
+        except Exception:
+            memory_conn.close()
+            raise
+        finally:
+            disk_conn.close()
+    memory_conn.row_factory = sqlite3.Row
+    memory_conn.execute("PRAGMA query_only = ON;")
+    return memory_conn
+
+
+def inspect_db_readonly(bus_dir: str | Path | None = None) -> dict[str, Any]:
+    """Inspect bus.db schema readiness, legacy task counts, and quarantined workspaces read-only."""
+    db_path = get_db_path(bus_dir)
+    conn = connect_db_readonly(bus_dir)
+    try:
+        tables, _indexes = _inspect_schema_objects(conn)
+        if "tasks" not in tables:
+            raise sqlite3.OperationalError("SQLite DB schema is not initialized (missing 'tasks' table)")
+
+        schema_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+        schema_ready = _is_schema_ready_readonly(conn)
+        task_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
+
+        if "kind" in task_cols:
+            total_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tasks WHERE COALESCE(kind, '') != 'shell';"
+            ).fetchone()
+            pending_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'pending' AND COALESCE(kind, '') != 'shell';"
+            ).fetchone()
+        else:
+            total_row = conn.execute("SELECT COUNT(*) AS cnt FROM tasks;").fetchone()
+            pending_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'pending';"
+            ).fetchone()
+        legacy = {
+            "total": int(total_row["cnt"]) if total_row else 0,
+            "pending": int(pending_row["cnt"]) if pending_row else 0,
+        }
+
+        quarantined: list[dict[str, Any]] = []
+        if "workspace_quarantine" in tables:
+            rows = conn.execute(
+                """
+                SELECT workspace_key, task_id, pgid, quarantined_at, reason
+                FROM workspace_quarantine
+                ORDER BY quarantined_at ASC;
+                """
+            ).fetchall()
+            quarantined = [dict(r) for r in rows]
+
+        return {
+            "db_path": db_path,
+            "schema_version": schema_version,
+            "schema_ready": schema_ready,
+            "legacy": legacy,
+            "quarantined": quarantined,
+        }
+    finally:
+        conn.close()
+
+
 def _safe_rollback(conn: sqlite3.Connection) -> None:
     """Rollback only if a transaction is active so BEGIN IMMEDIATE lock errors are never masked."""
     if conn.in_transaction:
@@ -277,7 +420,8 @@ def _inspect_schema_objects(conn: sqlite3.Connection) -> tuple[set[str], set[str
 def _is_schema_ready_readonly(conn: sqlite3.Connection) -> bool:
     """Verify WAL mode, user_version, tables, indexes, and v2.0 columns without taking a write lock."""
     journal_row = conn.execute("PRAGMA journal_mode;").fetchone()
-    if journal_row is None or str(journal_row[0]).lower() != "wal":
+    mode = getattr(conn, "source_journal_mode", journal_row[0] if journal_row else "")
+    if str(mode).lower() != "wal":
         return False
     uv_row = conn.execute("PRAGMA user_version;").fetchone()
     if uv_row is None or int(uv_row[0]) < CURRENT_SCHEMA_VERSION:
@@ -1428,9 +1572,30 @@ def prune_tasks(
     logs_dir = get_logs_dir(bus_dir)
     placeholders = ",".join("?" for _ in TERMINAL_STATUSES)
 
-    with _db_conn(bus_dir) as conn:
+    if dry_run:
         try:
-            conn.execute("BEGIN IMMEDIATE;")
+            conn = connect_db_readonly(bus_dir)
+        except FileNotFoundError:
+            return {"deleted_tasks": 0, "deleted_logs": 0, "freed_bytes": 0,
+                    "dry_run": True, "keep_days": safe_days, "keep_min": safe_min}
+        connection = conn
+    else:
+        connection = None
+
+    @contextmanager
+    def prune_connection() -> Iterator[sqlite3.Connection]:
+        if connection is not None:
+            try:
+                yield connection
+            finally:
+                connection.close()
+        else:
+            with _db_conn(bus_dir) as active:
+                yield active
+
+    with prune_connection() as conn:
+        try:
+            conn.execute("BEGIN;" if dry_run else "BEGIN IMMEDIATE;")
             keep_rows = conn.execute(
                 """
                 SELECT id FROM tasks

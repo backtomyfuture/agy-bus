@@ -1,6 +1,6 @@
 # Workflow & Operations Guide
 
-> `agy-bus · Host Command MCP` (v2.0.2) — **No `agy` CLI required.**
+> `agy-bus · Host Command MCP` (v2.0.3) — **No `agy` CLI required.**
 
 ## Dual-Mode Gemini Desktop Workflow
 
@@ -51,10 +51,10 @@ agy-bus refresh-env
 
 ## Troubleshooting
 
-- `agy-bus doctor` — checks DB permissions, legacy tasks, Worker heartbeat/version compatibility, `env_source`, `which` tool paths, LaunchAgent plist drift, and prints the recommended Gemini Desktop MCP Description.
+- `agy-bus doctor [--json] [--strict] [--read-only]` — checks DB permissions/schema readiness, legacy tasks, Worker heartbeat/version compatibility/degradation, `env_source`, `which` tool paths, whitelisted service log sizes (`service_logs`), and LaunchAgent plist drift, reporting both `ok` (DB health) and `ready` / `issues` (end-to-end readiness, distinct from non-blocking `hints`). Pass `--strict` in automation/CI to exit non-zero unless `ready` is `true` (default mode keeps `0 if db_ok else 1`). Pass `--read-only` to inspect without modifying the bus directory or migrating older schemas. SQLite DB and WAL are copied to a temporary directory for inspection; a changing snapshot is rejected and may require a retry.
 - `agy-bus install-service` — rewrites `~/Library/LaunchAgents/com.local.agy-bus.worker.plist` from the v2.0 template and reloads LaunchAgent.
 - `agy-bus logs [task_id]` — tails Worker stderr/MCP logs or a specific task log.
-- `agy-bus clean [--dry-run]` — prunes old terminal tasks and logs (default: 14 days, keep at least 50).
+- `agy-bus clean [--dry-run] [--service-logs] [--service-log-max-bytes N]` — prunes old terminal tasks and logs (default: 14 days, keep at least 50). With `--service-logs`, previews (`--dry-run`, without changing the bus directory) or truncates whitelisted service logs (`mcp_server.log`, `worker.launchd.stdout.log`, `worker.launchd.stderr.log`) **in place** while preserving their inode, tightening mode to `0600`, aligning kept tails (default `512 KiB`; `0` truncates to empty) to line boundaries, and refusing symlinks, hard links and FIFOs. Stop all service log writers before truncating: external writers do not share the cleanup lock, so concurrent writes can be lost or create sparse files. Cleanup processes serialize with each other. `doctor` emits a non-blocking hint when total service logs exceed `5 MiB`. With a custom `AGY_BUS_DIR`, launchd output may still be in the project `.agy_bus/logs` directory and is not included in these figures.
 
 ## Upgrading from v0.3 to v2.0
 
