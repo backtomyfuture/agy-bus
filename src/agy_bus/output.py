@@ -651,6 +651,8 @@ def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
         if b < 0x80:
             return data
         if b >= 0xC0:
+            if b < 0xC2 or b > 0xF4:
+                return data
             if b < 0xE0:
                 needed = 2
             elif b < 0xF0:
@@ -663,9 +665,16 @@ def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
 
 def _decode_chunk(raw: bytes, complete: bool) -> tuple[str, int]:
     usable = raw if complete else _trim_incomplete_utf8_tail(raw)
-    if not usable and raw:
-        usable = raw
     return usable.decode("utf-8", "replace"), len(usable)
+
+
+def _utf8_span_error_handler(exc: UnicodeError) -> tuple[str, int]:
+    if not isinstance(exc, UnicodeDecodeError):
+        raise exc
+    return (chr(0xD800 + (exc.end - exc.start)), exc.end)
+
+
+codecs.register_error("agybus_utf8_span", _utf8_span_error_handler)
 
 
 def _byte_offset_for_chars(raw: bytes, char_count: int) -> int:
@@ -678,32 +687,11 @@ def _byte_offset_for_chars(raw: bytes, char_count: int) -> int:
         raw.decode("utf-8")
         return len(decoded[:char_count].encode("utf-8"))
     except UnicodeDecodeError:
-        consumed_chars = 0
-        idx = 0
-        total = len(raw)
-        while idx < total and consumed_chars < char_count:
-            b = raw[idx]
-            if b < 0x80:
-                step = 1
-            elif 0xC2 <= b < 0xE0 and idx + 1 < total and (raw[idx + 1] & 0xC0) == 0x80:
-                step = 2
-            elif 0xE0 <= b < 0xF0 and idx + 2 < total:
-                try:
-                    raw[idx : idx + 3].decode("utf-8")
-                    step = 3
-                except UnicodeDecodeError:
-                    step = 1
-            elif 0xF0 <= b <= 0xF4 and idx + 3 < total:
-                try:
-                    raw[idx : idx + 4].decode("utf-8")
-                    step = 4
-                except UnicodeDecodeError:
-                    step = 1
-            else:
-                step = 1
-            idx += step
-            consumed_chars += 1
-        return idx
+        prefix = raw.decode("utf-8", "agybus_utf8_span")[:char_count]
+        return sum(
+            (ord(ch) - 0xD800) if "\ud800" <= ch <= "\udfff" else len(ch.encode("utf-8"))
+            for ch in prefix
+        )
 
 
 def _open_log(path: str, flags: int) -> int:
@@ -731,6 +719,51 @@ def open_regular_log_readonly(
         if not stat.S_ISREG(info.st_mode):
             raise OSError(f"Refusing non-regular log file: {path}")
         yield fh, info
+
+
+_MODE_TO_CODE = {
+    "range": "r",
+    "search": "s",
+    "evidence_window": "e",
+}
+_CODE_TO_MODE = {code: mode for mode, code in _MODE_TO_CODE.items()}
+
+
+def _cursor_fingerprint(
+    task_id: str,
+    dev: int,
+    ino: int,
+    start_line: int,
+    end_line: int,
+    search: str,
+    context_lines: int,
+    mode_code: str,
+    resolved_start: int,
+    resolved_end: int,
+    limit: int,
+    pos: int,
+    line: int,
+    col: int,
+    through: int,
+) -> str:
+    query = (
+        task_id,
+        dev,
+        ino,
+        start_line,
+        end_line,
+        search,
+        context_lines,
+        mode_code,
+        resolved_start,
+        resolved_end,
+        limit,
+        pos,
+        line,
+        col,
+        through,
+    )
+    return hashlib.sha256(repr(query).encode()).hexdigest()[:24]
 
 
 def read_output(
@@ -761,6 +794,10 @@ def read_output(
         or not isinstance(cursor, str)
     ):
         return {"error": "invalid_parameters"}
+    try:
+        search_bytes = search.encode("utf-8") if search else b""
+    except UnicodeEncodeError:
+        return {"error": "invalid_parameters"}
 
     task = db.get_task(task_id)
     if not task:
@@ -771,21 +808,22 @@ def read_output(
     effective_end = end_line
     view_mode = "search" if search else "range"
 
-    if start_line == 0:
-        if not live and not search and task["status"] in ("failed", "timed_out", "cancelled"):
-            nr = (task.get("evidence") or {}).get("next_read")
-            if isinstance(nr, dict) and isinstance(nr.get("start_line"), int) and nr["start_line"] >= 1:
-                effective_start = nr["start_line"]
-                if effective_end == 0 and isinstance(nr.get("end_line"), int) and nr["end_line"] >= effective_start:
-                    effective_end = nr["end_line"]
-                view_mode = "evidence_window"
+    if not cursor:
+        if start_line == 0:
+            if not live and not search and task["status"] in ("failed", "timed_out", "cancelled"):
+                nr = (task.get("evidence") or {}).get("next_read")
+                if isinstance(nr, dict) and isinstance(nr.get("start_line"), int) and nr["start_line"] >= 1:
+                    effective_start = nr["start_line"]
+                    if effective_end == 0 and isinstance(nr.get("end_line"), int) and nr["end_line"] >= effective_start:
+                        effective_end = nr["end_line"]
+                    view_mode = "evidence_window"
+                else:
+                    effective_start = 1
             else:
                 effective_start = 1
-        else:
-            effective_start = 1
 
-    if effective_end and effective_end < effective_start:
-        return {"error": "invalid_parameters"}
+        if effective_end and effective_end < effective_start:
+            return {"error": "invalid_parameters"}
 
     logs = db.get_logs_dir()
     if logs.is_symlink():
@@ -798,65 +836,84 @@ def read_output(
     try:
         with open_regular_log_readonly(path, mode="rb", expected_dir=logs) as (fh, info):
             start, end, is_partial = _bounds(fh, task_id, info.st_size, live)
-            if is_partial:
-                if search and effective_start > 1:
-                    return {
-                        "task_id": task_id,
-                        "status": task["status"],
-                        "live": live,
-                        "view_mode": view_mode,
-                        "start_line": effective_start,
-                        "partial": True,
-                        "content": "",
-                        "has_more": False,
-                    }
-                fh.seek(start)
-                raw = fh.read(min(end - start, max(65536, max_chars * 4)))
-                text, _ = _decode_chunk(raw, complete=False)
-                if search and search not in text:
-                    content = ""
-                else:
-                    label = "1:0 "
-                    chunk = text[: max(0, max_chars - len(label))]
-                    content = (label + chunk) if chunk else ""
+            current_end = end
+            pos, line, col, through = start, 1, 0, 0
+            if cursor:
+                try:
+                    parts = cursor.split(":")
+                    if len(parts) != 9:
+                        raise ValueError
+                    key, mode_code, *num_fields = parts
+                    if mode_code not in _CODE_TO_MODE:
+                        raise ValueError
+                    if not all(f.isascii() and f.isdigit() for f in num_fields):
+                        raise ValueError
+                    resolved_start, resolved_end, limit, pos, line, col, through = map(int, num_fields)
+                    if any(
+                        str(val) != raw_field
+                        for val, raw_field in zip(
+                            (resolved_start, resolved_end, limit, pos, line, col, through),
+                            num_fields,
+                        )
+                    ):
+                        raise ValueError
+                    if (
+                        resolved_start < 1
+                        or (resolved_end != 0 and resolved_end < resolved_start)
+                        or not start <= pos < limit <= end
+                        or not 1 <= line <= pos + 1
+                        or not 0 <= col <= pos
+                        or not 0 <= through <= limit + 11
+                        or (resolved_end and line > resolved_end)
+                    ):
+                        raise ValueError
+                    if start_line > 0 and resolved_start != start_line:
+                        raise ValueError
+                    if end_line > 0 and resolved_end != end_line:
+                        raise ValueError
+                    if bool(search) != (mode_code == "s"):
+                        raise ValueError
+                    if mode_code == "e" and (start_line != 0 or search):
+                        raise ValueError
+                    fingerprint = _cursor_fingerprint(
+                        task_id,
+                        info.st_dev,
+                        info.st_ino,
+                        start_line,
+                        end_line,
+                        search,
+                        context_lines,
+                        mode_code,
+                        resolved_start,
+                        resolved_end,
+                        limit,
+                        pos,
+                        line,
+                        col,
+                        through,
+                    )
+                    if key != fingerprint:
+                        raise ValueError
+                    effective_start = resolved_start
+                    effective_end = resolved_end
+                    view_mode = _CODE_TO_MODE[mode_code]
+                    end = limit
+                except ValueError:
+                    return {"error": "invalid_cursor"}
+            else:
+                mode_code = _MODE_TO_CODE[view_mode]
+
+            if is_partial and effective_start > 1:
                 return {
                     "task_id": task_id,
                     "status": task["status"],
                     "live": live,
                     "view_mode": view_mode,
-                    "start_line": 1,
+                    "start_line": effective_start,
                     "partial": True,
-                    "content": content,
+                    "content": "",
                     "has_more": False,
                 }
-            query = (
-                task_id,
-                info.st_dev,
-                info.st_ino,
-                effective_start,
-                effective_end,
-                search,
-                context_lines,
-            )
-            fingerprint = hashlib.sha256(repr(query).encode()).hexdigest()[:24]
-            pos, line, col, through = start, 1, 0, 0
-            if cursor:
-                try:
-                    key, *fields = cursor.split(":")
-                    if len(fields) != 5:
-                        raise ValueError
-                    limit, pos, line, col, through = map(int, fields)
-                    if (
-                        key != fingerprint
-                        or not start <= pos < limit <= end
-                        or not 1 <= line <= pos + 1
-                        or not 0 <= col <= pos
-                        or not 0 <= through <= limit + 11
-                    ):
-                        raise ValueError
-                    end = limit
-                except ValueError:
-                    return {"error": "invalid_cursor"}
 
             result: dict[str, Any] = {
                 "task_id": task_id,
@@ -865,31 +922,39 @@ def read_output(
                 "view_mode": view_mode,
                 "start_line": effective_start,
             }
+            if is_partial:
+                result["partial"] = True
             pieces: list[str] = []
             stop = min(pos + SCAN_BYTES, end)
-            search_bytes = search.encode("utf-8") if search else b""
+            partial_eof_trimmed = False
 
             while pos < stop and (not effective_end or line <= effective_end):
                 fh.seek(pos)
                 raw = fh.readline(min(65536, end - pos))
                 if not raw:
                     raise OSError
-                complete = raw.endswith(b"\n") or pos + len(raw) == end
+                raw_end = pos + len(raw)
+                complete = raw.endswith(b"\n") or (not is_partial and raw_end == end == current_end)
                 text, used_bytes = _decode_chunk(raw, complete)
+                if used_bytes == 0:
+                    if not complete and raw_end == end:
+                        partial_eof_trimmed = True
+                        break
+                    raise OSError
                 usable_raw = raw[:used_bytes]
-                omitted_note = ""
 
+                skip = 0
+                skip_bytes = 0
+                omitted_note = ""
+                next_through = through
                 if line >= effective_start and search:
                     if search in text:
-                        through = line + context_lines
-                        skip = max(0, text.index(search) - 80)
-                        if skip and len(text) > max_chars:
+                        next_through = line + context_lines
+                        candidate_skip = max(0, text.index(search) - 80)
+                        if candidate_skip and len(text) > max_chars:
+                            skip = candidate_skip
                             skip_bytes = _byte_offset_for_chars(usable_raw, skip)
                             omitted_note = f"...[omitted {col}..{col + skip - 1}] "
-                            pos += skip_bytes
-                            col += skip
-                            text = text[skip:]
-                            usable_raw = usable_raw[skip_bytes:]
                     elif line > through and complete:
                         for offset in range(1, context_lines + 1):
                             if effective_end and line + offset > effective_end:
@@ -898,16 +963,22 @@ def read_output(
                             if not ahead:
                                 break
                             if search_bytes in ahead:
-                                through = line + offset + context_lines
+                                next_through = line + offset + context_lines
                                 break
                             if not ahead.endswith(b"\n"):
                                 break
 
-                if line >= effective_start and (not search or line <= through):
-                    label = f"{line}:{col} {omitted_note}"
+                if line >= effective_start and (not search or line <= next_through):
+                    label = f"{line}:{col + skip} {omitted_note}"
                     room = max_chars - len(label)
                     if room < 1:
                         break
+                    through = next_through
+                    if skip:
+                        pos += skip_bytes
+                        col += skip
+                        text = text[skip:]
+                        usable_raw = usable_raw[skip_bytes:]
                     chunk = text[:room]
                     pieces.append(label + chunk)
                     max_chars -= len(label) + len(chunk)
@@ -916,7 +987,14 @@ def read_output(
                         pos += max(1, advance)
                         col += len(chunk)
                         break
-                elif search and not complete:
+                    if not complete:
+                        pos += len(usable_raw)
+                        col += len(text)
+                        if raw_end == end and pos < raw_end:
+                            partial_eof_trimmed = True
+                        break
+                elif line >= effective_start and search and not complete and raw_end < end:
+                    through = next_through
                     overlap = len(search) - 1
                     if len(text) > overlap:
                         keep_chars = len(text) - overlap
@@ -924,17 +1002,46 @@ def read_output(
                         pos += max(1, advance)
                         col += keep_chars
                         continue
+                else:
+                    through = next_through
 
                 if complete:
-                    pos += len(raw)
+                    pos = raw_end
                     line, col = line + 1, 0
                 else:
-                    pos += max(1, used_bytes)
+                    pos += len(usable_raw)
                     col += len(text)
+                    if raw_end == end and pos < raw_end:
+                        partial_eof_trimmed = True
+                        break
 
-            more = pos < end and (not effective_end or line <= effective_end)
+            more = (
+                not partial_eof_trimmed
+                and pos < end
+                and (not effective_end or line <= effective_end)
+            )
             if more:
-                result["next_cursor"] = f"{fingerprint}:{end}:{pos}:{line}:{col}:{through}"
+                next_fp = _cursor_fingerprint(
+                    task_id,
+                    info.st_dev,
+                    info.st_ino,
+                    start_line,
+                    end_line,
+                    search,
+                    context_lines,
+                    mode_code,
+                    effective_start,
+                    effective_end,
+                    end,
+                    pos,
+                    line,
+                    col,
+                    through,
+                )
+                result["next_cursor"] = (
+                    f"{next_fp}:{mode_code}:{effective_start}:{effective_end}:"
+                    f"{end}:{pos}:{line}:{col}:{through}"
+                )
             return {**result, "content": "".join(pieces), "has_more": more}
     except FileNotFoundError:
         return {"error": "log_not_ready" if live else "log_unavailable"}
