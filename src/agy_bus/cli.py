@@ -7,7 +7,9 @@ import json
 import os
 import platform
 import plistlib
+import shlex
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -40,14 +42,20 @@ def get_plist_path() -> Path:
 
 def _dir_size_bytes(path: Path) -> int:
     total = 0
-    if not path.exists():
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return 0
+        for root, _dirs, files in os.walk(path, onerror=lambda _err: None, followlinks=False):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    st = os.lstat(fpath)
+                    if stat.S_ISREG(st.st_mode):
+                        total += st.st_size
+                except OSError:
+                    pass
+    except OSError:
         return 0
-    for p in path.rglob("*"):
-        if p.is_file():
-            try:
-                total += p.stat().st_size
-            except OSError:
-                pass
     return total
 
 
@@ -141,28 +149,127 @@ def _print_recommended_description() -> None:
     )
 
 
+def _check_plist_legacy_timeout_hint(plist_path: Path) -> str | None:
+    if not plist_path.is_file():
+        return None
+    try:
+        plist_data = plistlib.loads(plist_path.read_bytes())
+    except Exception:
+        return None
+    if not isinstance(plist_data, dict):
+        return None
+    env_vars = plist_data.get("EnvironmentVariables")
+    if isinstance(env_vars, dict) and env_vars.get("AGY_TASK_TIMEOUT") == "1800":
+        return (
+            "LaunchAgent plist preserves legacy v0.3 AGY_TASK_TIMEOUT=1800 (1800s); "
+            "MCP calls omitting timeout_seconds still use 120s. "
+            "Edit the plist manually if you want to align with the v2.0 template default (120s)."
+        )
+    return None
+
+
+def _count_legacy_log_permissions(bus_dir: Path) -> tuple[int, str | None]:
+    try:
+        logs_dir = db.get_logs_dir(bus_dir)
+        if logs_dir.is_symlink() or not logs_dir.is_dir():
+            return 0, None
+        entries = list(logs_dir.iterdir())
+    except (OSError, RuntimeError):
+        return 0, None
+    count = 0
+    for entry in entries:
+        if not (entry.name.startswith("task_") and entry.name.endswith(".log")):
+            continue
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            count += 1
+    if count > 0:
+        hint = (
+            f"Found {count} legacy task_*.log file(s) in {logs_dir} without 0600 permissions. "
+            f"The parent logs/ directory is 0700 (isolated from other users); "
+            f"tighten permissions with `find {shlex.quote(str(logs_dir))} -maxdepth 1 -type f -name 'task_*.log' -exec chmod 600 {{}} +` "
+            f"or prune old logs with `agy-bus clean`."
+        )
+        return count, hint
+    return 0, None
+
+
 def _cmd_doctor(as_json: bool = False) -> int:
-    bus_dir = db.get_bus_dir()
-    db_path = db.init_db(bus_dir)
-    state = db.read_host_state(bus_dir)
-    worker_alive, hb_age = mcp_server._compute_worker_liveness(state)
-    worker_version = state.get("worker_version") if state else None
+    bus_dir: Path | None = None
+    db_path: Path | None = None
+    db_error: str | None = None
+    db_ok = False
+    state = None
+    legacy: dict[str, int] = {"total": 0, "pending": 0}
+    quarantined: list[dict] = []
+    try:
+        bus_dir = db.get_bus_dir()
+        db_path = db.get_db_path(bus_dir)
+        db_path = db.init_db(bus_dir)
+        db_ok = db_path.is_file()
+        state = db.read_host_state(bus_dir)
+        legacy = db.count_legacy_tasks(bus_dir)
+        quarantined = db.list_quarantined_workspaces(bus_dir)
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        db_ok = False
+        db_error = str(exc)
+        state = None
+        legacy = {"total": 0, "pending": 0}
+        quarantined = []
+
+    state_valid = isinstance(state, dict)
+    worker_alive, hb_age = mcp_server._compute_worker_liveness(state if state_valid else None)
+    worker_version = state.get("worker_version") if state_valid else None
     version_compatible = mcp_server._is_version_compatible(__version__, worker_version)
-    legacy = db.count_legacy_tasks(bus_dir)
-    quarantined = db.list_quarantined_workspaces(bus_dir)
-    host_path = state.get("path") if isinstance(state, dict) and isinstance(state.get("path"), str) else None
+    worker_degraded = bool(state.get("degraded")) if (worker_alive and state_valid) else False
+    raw_pending = state.get("pending_completions") if (worker_alive and state_valid) else None
+    pending_completions = (
+        raw_pending
+        if isinstance(raw_pending, int) and not isinstance(raw_pending, bool) and raw_pending >= 0
+        else 0
+    )
+    raw_last_error = state.get("last_persistence_error") if (worker_alive and state_valid and worker_degraded) else None
+    last_persistence_error = raw_last_error if isinstance(raw_last_error, str) and raw_last_error else None
+    host_path = state.get("path") if state_valid and isinstance(state.get("path"), str) else None
     tools = env.resolve_tools(env_path=host_path)
     plist_path = get_plist_path()
     plist_drift = _check_plist_drift(plist_path)
+    hints: list[str] = []
+    if db_error is not None:
+        hints.append(f"SQLite bus initialization failed: {db_error}")
+    timeout_hint = _check_plist_legacy_timeout_hint(plist_path)
+    if timeout_hint:
+        hints.append(timeout_hint)
+    if bus_dir is not None:
+        legacy_log_permissions_count, log_perm_hint = _count_legacy_log_permissions(bus_dir)
+        if log_perm_hint:
+            hints.append(log_perm_hint)
+    else:
+        legacy_log_permissions_count = 0
 
     venv_mcp = Path(sys.executable).parent / "agy-bus-mcp"
     mcp_path = str(venv_mcp) if venv_mcp.exists() else (shutil.which("agy-bus-mcp") or str(venv_mcp))
     cli_in_path = shutil.which("agy-bus")
 
-    bus_size_bytes = _dir_size_bytes(bus_dir)
-    db_ok = db_path.is_file()
-    dir_mode = _octal_mode(bus_dir)
-    db_mode = _octal_mode(db_path)
+    if bus_dir is not None:
+        try:
+            bus_is_symlink = bus_dir.is_symlink()
+        except (OSError, RuntimeError):
+            bus_is_symlink = True
+        bus_size_bytes = 0 if bus_is_symlink else _dir_size_bytes(bus_dir)
+        dir_mode = _octal_mode(bus_dir)
+        bus_dir_display = str(bus_dir)
+    else:
+        bus_size_bytes = 0
+        dir_mode = None
+        bus_dir_display = os.environ.get("AGY_BUS_DIR") or str(db.DEFAULT_BUS_DIR)
+    db_mode = _octal_mode(db_path) if db_path is not None else None
+    db_path_display = str(db_path) if db_path is not None else None
 
     if as_json:
         payload = {
@@ -170,46 +277,64 @@ def _cmd_doctor(as_json: bool = False) -> int:
             "version": __version__,
             "platform": platform.system(),
             "python_version": platform.python_version(),
-            "bus_dir": str(bus_dir),
+            "bus_dir": bus_dir_display,
             "bus_dir_mode": dir_mode,
             "bus_size_bytes": bus_size_bytes,
-            "db_path": str(db_path),
+            "db_path": db_path_display,
             "db_mode": db_mode,
             "db_ok": db_ok,
+            "db_error": db_error,
             "cli_in_path": cli_in_path,
             "mcp_command": mcp_path,
             "worker_alive": worker_alive,
-            "worker_pid": state.get("worker_pid") if state else None,
+            "worker_pid": state.get("worker_pid") if state_valid else None,
             "worker_version": worker_version,
             "version_compatible": version_compatible,
+            "worker_degraded": worker_degraded,
+            "pending_completions": pending_completions,
+            "last_persistence_error": last_persistence_error,
             "heartbeat_age_seconds": hb_age,
-            "shell": state.get("shell") if state else None,
-            "env_source": state.get("env_source") if state else None,
-            "env_degraded": state.get("env_degraded") if state else None,
-            "env_degraded_reason": state.get("env_degraded_reason") if state else None,
+            "shell": state.get("shell") if state_valid else None,
+            "env_source": state.get("env_source") if state_valid else None,
+            "env_degraded": state.get("env_degraded") if state_valid else None,
+            "env_degraded_reason": state.get("env_degraded_reason") if state_valid else None,
             "tools": tools,
             "legacy_tasks": legacy,
+            "legacy_log_permissions_count": legacy_log_permissions_count,
             "quarantined_workspaces": quarantined,
             "plist_path": str(plist_path),
             "plist_exists": plist_path.is_file(),
             "plist_drift": plist_drift,
+            "hints": hints,
             "recommended_mcp_description": RECOMMENDED_MCP_DESCRIPTION,
         }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
         return 0 if db_ok else 1
 
     print(f"agy-bus · Host Command MCP doctor (v{__version__})")
     print("=" * 56)
     print(f"Platform       : {platform.system()} {platform.release()} (Python {platform.python_version()})")
-    print(f"Bus directory  : {bus_dir} ({_format_bytes(bus_size_bytes)}, mode={dir_mode})")
-    print(f"SQLite DB      : {db_path} ({'OK' if db_ok else 'MISSING'}, mode={db_mode})")
+    print(f"Bus directory  : {bus_dir_display} ({_format_bytes(bus_size_bytes)}, mode={dir_mode})")
+    db_status_label = "OK" if db_ok else (f"ERROR ({db_error})" if db_error else "MISSING")
+    print(f"SQLite DB      : {db_path_display} ({db_status_label}, mode={db_mode})")
     print(f"Legacy tasks   : total={legacy['total']} pending={legacy['pending']}")
     print(f"agy-bus in PATH: {cli_in_path or 'NOT IN PATH (symlink ~/.local/bin/agy-bus)'}")
     if worker_alive:
         compat = "OK" if version_compatible else f"MISMATCH (bridge={__version__}, worker={worker_version})"
-        print(f"Worker status  : RUNNING (pid={state.get('worker_pid')}, version={worker_version}, compat={compat}, hb={hb_age}s ago)")
+        degraded_suffix = (
+            f" DEGRADED (pending_completions={pending_completions}, error={last_persistence_error or 'unknown'})"
+            if worker_degraded
+            else ""
+        )
+        print(
+            f"Worker status  : RUNNING (pid={state.get('worker_pid')}, version={worker_version}, compat={compat}, hb={hb_age}s ago)"
+            f"{degraded_suffix}"
+        )
     elif state is not None:
-        print(f"Worker status  : STALE / OFFLINE (last heartbeat {hb_age}s ago)")
+        if hb_age is None:
+            print("Worker status  : STALE / OFFLINE (heartbeat timestamp invalid or missing)")
+        else:
+            print(f"Worker status  : STALE / OFFLINE (last heartbeat {hb_age}s ago)")
     else:
         print("Worker status  : NOT STARTED (run `agy-bus install-service` or `agy-bus worker`)")
     if state is not None:
@@ -227,6 +352,10 @@ def _cmd_doctor(as_json: bool = False) -> int:
         print("Plist warnings :")
         for issue in plist_drift:
             print(f"  - {issue}")
+    if hints:
+        print("Hints          :")
+        for hint in hints:
+            print(f"  - {hint}")
     print("-" * 56)
     print("Gemini Desktop Local MCP Command:")
     print(f"  {mcp_path}")
@@ -402,14 +531,51 @@ def _cmd_update(no_restart: bool) -> int:
     git_bin = shutil.which("git")
     uv_bin = shutil.which("uv")
 
-    if (PROJECT_ROOT / ".git").is_dir() and git_bin:
-        print(f"==> Updating repository in {PROJECT_ROOT}...")
-        pull = subprocess.run([git_bin, "-C", str(PROJECT_ROOT), "pull", "--ff-only"], check=False)
-        if pull.returncode != 0:
-            print("git pull failed (local uncommitted changes or network issue).", file=sys.stderr)
-            return pull.returncode
-    else:
-        print(f"==> Skipping git pull ({PROJECT_ROOT} is not a git clone).")
+    if not (PROJECT_ROOT / ".git").exists() or not git_bin:
+        reason = (
+            f"{PROJECT_ROOT} is not a git clone (likely a tarball install)"
+            if not (PROJECT_ROOT / ".git").exists()
+            else "git is not available in PATH"
+        )
+        print(
+            f"Error: cannot update via `agy-bus update` because {reason}.\n"
+            f"No source code was pulled or updated. To upgrade, re-run the installer:\n"
+            f"  curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh | bash -s -- --dir {shlex.quote(str(PROJECT_ROOT))}",
+            file=sys.stderr,
+        )
+        return 1
+
+    toplevel_proc = subprocess.run(
+        [git_bin, "-C", str(PROJECT_ROOT), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if toplevel_proc.returncode != 0:
+        print(
+            f"Error: failed to verify git repository root for {PROJECT_ROOT}: "
+            f"{(toplevel_proc.stderr or '').strip() or 'rev-parse failed'}",
+            file=sys.stderr,
+        )
+        return 1
+    raw_toplevel = toplevel_proc.stdout.rstrip("\r\n")
+    try:
+        same_root = bool(raw_toplevel) and os.path.samefile(raw_toplevel, PROJECT_ROOT)
+    except OSError:
+        same_root = False
+    if not same_root:
+        print(
+            f"Error: refusing to pull mismatched git repository root "
+            f"({raw_toplevel or '<empty>'} != {PROJECT_ROOT.resolve()}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"==> Updating repository in {PROJECT_ROOT}...")
+    pull = subprocess.run([git_bin, "-C", str(PROJECT_ROOT), "pull", "--ff-only"], check=False)
+    if pull.returncode != 0:
+        print("git pull failed (local uncommitted changes or network issue).", file=sys.stderr)
+        return pull.returncode
 
     if uv_bin:
         print("==> Syncing dependencies with uv...")
