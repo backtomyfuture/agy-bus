@@ -16,6 +16,7 @@ import platform
 import select
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -41,6 +42,7 @@ logger = logging.getLogger("agy_bus.worker")
 
 DEFAULT_POLL_INTERVAL = 0.5
 DEFAULT_MAX_WORKERS = 2
+DEFAULT_MAX_WORKSPACE_PROBES_PER_TICK = 16
 DEFAULT_TASK_TIMEOUT = 120
 DEFAULT_QUEUE_TTL = 300
 DEFAULT_NOTIFY_MIN_SECONDS = 25.0
@@ -67,11 +69,27 @@ def _env_bool(name: str, default: bool = True) -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off", "")
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip()
+    if not cleaned:
+        logger.warning("Invalid %s=%r (empty); falling back to default %d.", name, raw, default)
+        return default
+    try:
+        return max(1, int(cleaned))
+    except ValueError:
+        logger.warning("Invalid %s=%r (expected integer); falling back to default %d.", name, raw, default)
+        return default
+
+
 @dataclass
 class WorkerConfig:
     bus_dir: Path
     poll_interval: float = DEFAULT_POLL_INTERVAL
     max_workers: int = DEFAULT_MAX_WORKERS
+    max_workspace_probes_per_tick: int = DEFAULT_MAX_WORKSPACE_PROBES_PER_TICK
     task_timeout: int = DEFAULT_TASK_TIMEOUT
     queue_ttl: int = DEFAULT_QUEUE_TTL
     max_log_bytes: int = output.DEFAULT_MAX_LOG_BYTES
@@ -92,6 +110,10 @@ class WorkerConfig:
             bus_dir=db.get_bus_dir(),
             poll_interval=max(0.05, float(os.environ.get("AGY_POLL_INTERVAL", str(DEFAULT_POLL_INTERVAL)))),
             max_workers=max(1, int(os.environ.get("AGY_MAX_WORKERS", str(DEFAULT_MAX_WORKERS)))),
+            max_workspace_probes_per_tick=_env_positive_int(
+                "AGY_MAX_WORKSPACE_PROBES_PER_TICK",
+                DEFAULT_MAX_WORKSPACE_PROBES_PER_TICK,
+            ),
             task_timeout=max(1, int(os.environ.get("AGY_TASK_TIMEOUT", str(DEFAULT_TASK_TIMEOUT)))),
             queue_ttl=max(1, int(os.environ.get("AGY_QUEUE_TTL", str(DEFAULT_QUEUE_TTL)))),
             max_log_bytes=max(
@@ -283,6 +305,11 @@ class HostCommandWorker:
         self._lock = threading.Lock()
         self._host_state_lock = threading.Lock()
         self._busy_workspaces: set[str] = set()
+        self._conservative_pending_tasks: set[str] = set()
+        self._conservative_running_workspaces: dict[str, set[str]] = {}
+        self._quarantine_probe_cache: dict[str, env.WorkspaceProbeResult] = {}
+        self._quarantine_conservative_workspaces: set[str] = set()
+        self._quarantine_extra_busy_workspaces: set[str] = set()
         self._running_task_ids: set[str] = set()
         self._active_futures: set[Future[None]] = set()
         self._pending_completions: dict[str, dict[str, Any]] = {}
@@ -346,6 +373,8 @@ class HostCommandWorker:
         }
         if degraded:
             logger.warning("Login shell env probe degraded to base PATH (%s).", reason)
+        with self._lock:
+            self._quarantine_probe_cache.clear()
         self._write_host_state(force=True)
 
     def _write_host_state(self, force: bool = False) -> None:
@@ -465,19 +494,144 @@ class HostCommandWorker:
         except Exception as exc:
             logger.debug("Auto-prune skipped/failed: %s", exc)
 
-    def _sync_pending_workspace_keys(self) -> None:
-        pending = db.list_pending_shell_cwds(self.config.bus_dir, only_unresolved=True)
-        if not pending:
-            return
-        resolved_cache: dict[str, str] = {}
-        updates: dict[str, str] = {}
+    def _release_workspace_locked(self, ws_key: str, task_id: str) -> None:
+        """Release workspace mutex and conservative running mark (caller must hold self._lock)."""
+        self._busy_workspaces.discard(ws_key)
+        cons_tids = self._conservative_running_workspaces.get(ws_key)
+        if cons_tids is not None:
+            cons_tids.discard(task_id)
+            if not cons_tids:
+                self._conservative_running_workspaces.pop(ws_key, None)
+
+    def _sync_quarantine_workspace_probes(self) -> bool:
+        """Probe active quarantined workspaces (cached by key) to preserve conservative/root exclusion.
+
+        Returns True when additional unprobed quarantined workspaces remain for the next poll tick.
+        """
+        quarantined = db.list_quarantined_workspaces(bus_dir=self.config.bus_dir)
+        active_keys: set[str] = set()
+        for item in quarantined:
+            raw_ws = item.get("workspace_key")
+            if not isinstance(raw_ws, str) or not raw_ws.strip():
+                continue
+            try:
+                active_keys.add(db.canonicalize_cwd(raw_ws))
+            except (OSError, ValueError):
+                active_keys.add(raw_ws.strip())
+
+        if not active_keys:
+            with self._lock:
+                self._quarantine_probe_cache.clear()
+                self._quarantine_conservative_workspaces.clear()
+                self._quarantine_extra_busy_workspaces.clear()
+            return False
+
+        with self._lock:
+            cached: dict[str, env.WorkspaceProbeResult] = {
+                k: v for k, v in self._quarantine_probe_cache.items() if k in active_keys
+            }
+            cache_keys_match = set(self._quarantine_probe_cache.keys()) == active_keys
+
+        to_probe = [k for k in sorted(active_keys) if k not in cached]
+        if not to_probe and cache_keys_match:
+            return False
+
+        probe_budget = max(1, int(self.config.max_workspace_probes_per_tick))
+        deferred = len(to_probe) > probe_budget
         env_path = self._exec_env.get("PATH")
-        for task_id, cwd, _existing_key in pending:
+        for q_ws in to_probe[:probe_budget]:
+            probe_res = env.probe_workspace_key(q_ws, env_path=env_path)
+            cached[q_ws] = probe_res
+            if probe_res.status == "probe_failed":
+                logger.warning(
+                    "Git workspace probe failed for quarantined workspace=%s (%s); "
+                    "holding conservative ancestor/descendant exclusion.",
+                    q_ws,
+                    probe_res.reason or "unknown",
+                )
+
+        cons_ws: set[str] = set()
+        extra_busy: set[str] = set()
+        for q_ws in active_keys:
+            probe_res = cached.get(q_ws)
+            # Fail safe: hold conservative exclusion until an entry finishes probing or if probing fails.
+            if probe_res is None or probe_res.status == "probe_failed":
+                cons_ws.add(q_ws)
+            elif probe_res.status == "not_git":
+                try:
+                    exists_dir = stat.S_ISDIR(os.stat(q_ws).st_mode)
+                except (OSError, ValueError):
+                    exists_dir = False
+                if not exists_dir:
+                    cons_ws.add(q_ws)
+            elif probe_res.status == "git_root":
+                try:
+                    resolved_root = db.canonicalize_cwd(probe_res.workspace_key)
+                except (OSError, ValueError):
+                    cons_ws.add(q_ws)
+                else:
+                    if resolved_root != q_ws:
+                        extra_busy.add(resolved_root)
+
+        with self._lock:
+            self._quarantine_probe_cache = cached
+            self._quarantine_conservative_workspaces = cons_ws
+            self._quarantine_extra_busy_workspaces = extra_busy
+            if deferred:
+                self._last_activity = time.monotonic()
+        return deferred
+
+    def _sync_pending_workspace_keys(self) -> bool:
+        """Resolve unresolved pending shell workspace keys within the per-tick probe budget.
+
+        Returns True when additional unresolved unique cwds remain for the next poll tick.
+        """
+        all_pending = db.list_pending_shell_cwds(self.config.bus_dir, only_unresolved=False)
+        all_pending_ids = {task_id for task_id, _cwd, _key in all_pending}
+        with self._lock:
+            self._conservative_pending_tasks.intersection_update(all_pending_ids)
+        unresolved = [(task_id, cwd) for task_id, cwd, existing_key in all_pending if not existing_key]
+        if not unresolved:
+            return False
+
+        probe_budget = max(1, int(self.config.max_workspace_probes_per_tick))
+        resolved_cache: dict[str, env.WorkspaceProbeResult] = {}
+        updates: dict[str, str] = {}
+        failed_tids: set[str] = set()
+        succeeded_tids: set[str] = set()
+        deferred = False
+        env_path = self._exec_env.get("PATH")
+        for task_id, cwd in unresolved:
             if cwd not in resolved_cache:
-                resolved_cache[cwd] = env.resolve_workspace_key(cwd, env_path=env_path)
-            updates[task_id] = resolved_cache[cwd]
+                if len(resolved_cache) >= probe_budget:
+                    deferred = True
+                    continue
+                probe_res = env.probe_workspace_key(cwd, env_path=env_path)
+                resolved_cache[cwd] = probe_res
+                if probe_res.status == "probe_failed":
+                    logger.warning(
+                        "Git workspace probe failed for cwd=%s (%s); "
+                        "falling back to workspace_key=%s with conservative ancestor/descendant serialization.",
+                        cwd,
+                        probe_res.reason or "unknown",
+                        probe_res.workspace_key,
+                    )
+            probe_res = resolved_cache[cwd]
+            updates[task_id] = probe_res.workspace_key
+            if probe_res.status == "probe_failed":
+                failed_tids.add(task_id)
+            else:
+                succeeded_tids.add(task_id)
+
         if updates:
             db.update_task_workspace_keys(updates, bus_dir=self.config.bus_dir)
+        with self._lock:
+            self._conservative_pending_tasks.intersection_update(all_pending_ids)
+            self._conservative_pending_tasks.update(failed_tids)
+            self._conservative_pending_tasks.difference_update(succeeded_tids)
+            if deferred:
+                self._last_activity = time.monotonic()
+        return deferred
 
     def _drain_stream(
         self,
@@ -585,7 +739,7 @@ class HostCommandWorker:
             if from_pending:
                 self._pending_completions.pop(task_id, None)
             self._running_task_ids.discard(task_id)
-            self._busy_workspaces.discard(ws_key)
+            self._release_workspace_locked(ws_key, task_id)
 
         if fallback_exc is None and fallback_outcome in ("committed", "already_committed"):
             logger.error(
@@ -706,7 +860,7 @@ class HostCommandWorker:
             else:
                 with self._lock:
                     self._pending_completions.pop(task_id, None)
-                    self._busy_workspaces.discard(ws_key)
+                    self._release_workspace_locked(ws_key, task_id)
                 resolved += 1
                 state_changed = True
                 if outcome in ("committed", "already_committed"):
@@ -812,7 +966,7 @@ class HostCommandWorker:
 
         with self._lock:
             self._running_task_ids.discard(task_id)
-            self._busy_workspaces.discard(ws_key)
+            self._release_workspace_locked(ws_key, task_id)
         self._write_host_state(force=True)
 
         if outcome in ("committed", "already_committed"):
@@ -844,13 +998,15 @@ class HostCommandWorker:
 
     def execute_task(self, task: dict[str, Any]) -> None:
         """Execute a single claimed shell task with bounded logging and safe termination."""
-        task_id = task["id"]
-        cwd = task["cwd"]
-        ws_key = db.canonicalize_cwd(task.get("workspace_key") or cwd)
-        command = task.get("prompt", "")
-        effective_timeout = (
-            int(task["timeout_seconds"]) if task.get("timeout_seconds") else self.config.task_timeout
-        )
+        raw_task_id = task.get("id")
+        task_id = raw_task_id if isinstance(raw_task_id, str) else repr(raw_task_id)
+        raw_cwd = task.get("cwd")
+        cwd = raw_cwd if isinstance(raw_cwd, str) else ""
+        raw_ws = task.get("workspace_key") or cwd
+        try:
+            ws_key = db.canonicalize_cwd(raw_ws) if isinstance(raw_ws, str) and raw_ws else cwd
+        except (OSError, ValueError):
+            ws_key = raw_ws if isinstance(raw_ws, str) else cwd
 
         status = "failed"
         exit_code: int | None = None
@@ -867,6 +1023,10 @@ class HostCommandWorker:
         terminated_tree = False
 
         try:
+            command = task.get("prompt", "")
+            effective_timeout = (
+                int(task["timeout_seconds"]) if task.get("timeout_seconds") else self.config.task_timeout
+            )
             if not db.validate_task_id(task_id):
                 note = f"Refusing task with invalid task_id: {task_id!r}"
                 exit_code = -4
@@ -1011,45 +1171,55 @@ class HostCommandWorker:
                     except OSError:
                         pass
 
-            if writer is not None:
-                writer.finalize(status=status, exit_code=exit_code, note=note)
-                reason = note or (f"Command exited with code {exit_code}." if exit_code else "")
-                summary, truncated, evidence = writer.build_summary(
-                    status=status,
-                    exit_code=exit_code,
-                    reason=reason,
-                )
-                output_lines = writer.output_lines
-                log_bytes = writer.log_bytes
-                log_capped = writer.log_capped
-                readable_lines = writer.persisted_lines()
-            else:
-                output_lines = None
-                log_bytes = None
-                log_capped = False
-                readable_lines = None
-                summary = summary or note or "Task failed before log initialization."
+            try:
+                if writer is not None:
+                    writer.finalize(status=status, exit_code=exit_code, note=note)
+                    reason = note or (f"Command exited with code {exit_code}." if exit_code else "")
+                    summary, truncated, evidence = writer.build_summary(
+                        status=status,
+                        exit_code=exit_code,
+                        reason=reason,
+                    )
+                    output_lines = writer.output_lines
+                    log_bytes = writer.log_bytes
+                    log_capped = writer.log_capped
+                    readable_lines = writer.persisted_lines()
+                else:
+                    output_lines = None
+                    log_bytes = None
+                    log_capped = False
+                    readable_lines = None
+                    summary = summary or note or "Task failed before log initialization."
 
-            self._persist_completion(
-                task_id=task_id,
-                ws_key=ws_key,
-                cwd=cwd,
-                complete_kwargs={
-                    "task_id": task_id,
-                    "status": status,
-                    "exit_code": exit_code,
-                    "summary": summary,
-                    "output_lines": output_lines,
-                    "log_bytes": log_bytes,
-                    "log_capped": log_capped,
-                    "readable_lines": readable_lines,
-                    "truncated": truncated,
-                    "evidence": evidence,
-                    "bus_dir": self.config.bus_dir,
-                },
-                spawned=spawned,
-                exec_elapsed=exec_elapsed,
-            )
+                self._persist_completion(
+                    task_id=task_id,
+                    ws_key=ws_key,
+                    cwd=cwd,
+                    complete_kwargs={
+                        "task_id": task_id,
+                        "status": status,
+                        "exit_code": exit_code,
+                        "summary": summary,
+                        "output_lines": output_lines,
+                        "log_bytes": log_bytes,
+                        "log_capped": log_capped,
+                        "readable_lines": readable_lines,
+                        "truncated": truncated,
+                        "evidence": evidence,
+                        "bus_dir": self.config.bus_dir,
+                    },
+                    spawned=spawned,
+                    exec_elapsed=exec_elapsed,
+                )
+            except Exception as exc:
+                self._handle_unrecoverable_completion_error(
+                    task_id=task_id,
+                    ws_key=ws_key,
+                    exc=exc,
+                    context="finalizing",
+                    from_pending=False,
+                )
+                self._write_host_state(force=True)
 
     def _poll_and_dispatch(self, executor: ThreadPoolExecutor) -> int:
         with self._lock:
@@ -1060,12 +1230,19 @@ class HostCommandWorker:
             with self._lock:
                 if self._pending_completions or len(self._active_futures) >= self.config.max_workers:
                     break
-                busy_snapshot = set(self._busy_workspaces)
+                busy_snapshot = self._busy_workspaces | self._quarantine_extra_busy_workspaces
+                conservative_busy_snapshot = (
+                    set(self._conservative_running_workspaces.keys())
+                    | self._quarantine_conservative_workspaces
+                )
+                conservative_tids_snapshot = set(self._conservative_pending_tasks)
 
             task = db.claim_next_task(
                 busy_workspaces=busy_snapshot,
                 default_ttl_seconds=self.config.queue_ttl,
                 bus_dir=self.config.bus_dir,
+                conservative_busy_workspaces=conservative_busy_snapshot,
+                conservative_task_ids=conservative_tids_snapshot,
             )
             if task is None:
                 break
@@ -1075,6 +1252,9 @@ class HostCommandWorker:
             with self._lock:
                 self._busy_workspaces.add(ws_key)
                 self._running_task_ids.add(task_id)
+                if task_id in self._conservative_pending_tasks:
+                    self._conservative_pending_tasks.discard(task_id)
+                    self._conservative_running_workspaces.setdefault(ws_key, set()).add(task_id)
 
             fut = executor.submit(self.execute_task, task)
             with self._lock:
@@ -1151,6 +1331,13 @@ class HostCommandWorker:
             except Exception as exc:
                 logger.exception("Failed recovering stale tasks during startup: %s", exc)
 
+            reset_count = db.reset_pending_workspace_keys(bus_dir=self.config.bus_dir)
+            if reset_count:
+                logger.info(
+                    "Reset workspace_key for %d pending shell task(s) to re-probe on startup.",
+                    reset_count,
+                )
+
             try:
                 released = db.refresh_quarantined_workspaces(bus_dir=self.config.bus_dir)
                 for item in released:
@@ -1175,6 +1362,10 @@ class HostCommandWorker:
                 logger.info("Expired %d stale queued command(s).", expired)
 
             self._refresh_env()
+            try:
+                self._sync_quarantine_workspace_probes()
+            except Exception as exc:
+                logger.exception("Failed probing quarantined workspaces during startup: %s", exc)
             self._prune_if_needed()
 
             logger.info(
@@ -1223,9 +1414,14 @@ class HostCommandWorker:
                                     bus_dir=self.config.bus_dir,
                                 )
                                 db.reject_legacy_tasks(bus_dir=self.config.bus_dir)
-                                self._sync_pending_workspace_keys()
+                                has_more_quarantine_probes = self._sync_quarantine_workspace_probes()
+                                has_more_probes = self._sync_pending_workspace_keys()
                                 dispatched = self._poll_and_dispatch(executor)
-                            delay = min(0.05, self.config.poll_interval) if dispatched else self._poll_delay()
+                            delay = (
+                                min(0.05, self.config.poll_interval)
+                                if (dispatched or has_more_probes or has_more_quarantine_probes)
+                                else self._poll_delay()
+                            )
                     except Exception as exc:
                         logger.exception("Error in worker poll loop: %s", exc)
                         delay = min(0.5, self.config.poll_interval)

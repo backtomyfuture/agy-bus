@@ -1965,3 +1965,668 @@ def test_host_state_active_tasks_drops_to_zero_immediately_on_completion(tmp_pat
     hs_after_stop = db.read_host_state(bus_dir)
     assert hs_after_stop is not None
     assert hs_after_stop["active_tasks"] == 0
+
+
+def _trace_overlap_cmd(trace_path: Path, tag: str, sleep_seconds: float = 0.35) -> str:
+    py = sys.executable
+    return (
+        f"{py} -c \"import json,time; s=time.time(); time.sleep({sleep_seconds}); e=time.time(); "
+        f"open({str(trace_path)!r},'a').write(json.dumps({{'tag':{tag!r},'s':s,'e':e}})+'\\n')\""
+    )
+
+
+def _intervals_overlap(a: dict[str, float], b: dict[str, float], slack: float = 0.04) -> bool:
+    return a["s"] < b["e"] - slack and b["s"] < a["e"] - slack
+
+
+def test_worker_conservative_mutex_when_git_probe_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P1-6: Probe failures serialize overlapping ancestor/descendant dirs while unrelated dirs run in parallel."""
+    bus_dir = tmp_path / "bus"
+    repo = tmp_path / "repo"
+    sub = repo / "sub"
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    sub.mkdir(parents=True)
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    def _always_fail(cwd: str, env_path: str | None = None):
+        return worker_mod.env.WorkspaceProbeResult(
+            workspace_key=db.canonicalize_cwd(cwd),
+            status="probe_failed",
+            reason="git rev-parse timed out",
+        )
+
+    monkeypatch.setattr(worker_mod.env, "probe_workspace_key", _always_fail)
+
+    trace = tmp_path / "conservative_trace.jsonl"
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+    with caplog.at_level(logging.WARNING, logger="agy_bus.worker"):
+        w, th = _start_worker_thread(cfg)
+        try:
+            # 1. /repo and /repo/sub must run strictly serially
+            t_root, _ = db.enqueue_command(_trace_overlap_cmd(trace, "root", 0.35), str(repo), bus_dir=bus_dir)
+            t_sub, _ = db.enqueue_command(_trace_overlap_cmd(trace, "sub", 0.35), str(sub), bus_dir=bus_dir)
+            assert _wait_terminal(t_root["task_id"], bus_dir)["status"] == "done"
+            assert _wait_terminal(t_sub["task_id"], bus_dir)["status"] == "done"
+
+            # 2. Unrelated /repo-a and /repo-b still run concurrently
+            t_a, _ = db.enqueue_command(_trace_overlap_cmd(trace, "a", 0.4), str(repo_a), bus_dir=bus_dir)
+            t_b, _ = db.enqueue_command(_trace_overlap_cmd(trace, "b", 0.4), str(repo_b), bus_dir=bus_dir)
+            assert _wait_terminal(t_a["task_id"], bus_dir)["status"] == "done"
+            assert _wait_terminal(t_b["task_id"], bus_dir)["status"] == "done"
+        finally:
+            w.stop()
+            th.join(timeout=5)
+
+    events = {json.loads(line)["tag"]: json.loads(line) for line in trace.read_text().splitlines()}
+    assert not _intervals_overlap(events["root"], events["sub"])
+    assert _intervals_overlap(events["a"], events["b"])
+    assert any("probe failed" in r.message.lower() and "timed out" in r.message for r in caplog.records)
+    assert w._conservative_pending_tasks == set()
+    assert w._conservative_running_workspaces == {}
+
+
+def test_worker_conservative_mutex_single_side_failures_and_quarantine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-6: Single-side probe failure (either running or candidate) serializes ancestor/descendant; quarantine blocks."""
+    bus_dir = tmp_path / "bus"
+    repo = tmp_path / "one-side"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    real_repo = db.canonicalize_cwd(str(repo))
+    real_sub = db.canonicalize_cwd(str(sub))
+
+    # Subdir fails probe, root succeeds as git_root
+    def _fail_sub_only(cwd: str, env_path: str | None = None):
+        canon = db.canonicalize_cwd(cwd)
+        if canon == real_sub:
+            return worker_mod.env.WorkspaceProbeResult(
+                workspace_key=canon,
+                status="probe_failed",
+                reason="dubious ownership",
+            )
+        return worker_mod.env.WorkspaceProbeResult(workspace_key=real_repo, status="git_root")
+
+    monkeypatch.setattr(worker_mod.env, "probe_workspace_key", _fail_sub_only)
+    trace = tmp_path / "one_side_trace.jsonl"
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+    w, th = _start_worker_thread(cfg)
+    try:
+        # Case A: root (ok) runs first, sub (probe_failed) queued -> must serialize
+        t1_root, _ = db.enqueue_command(_trace_overlap_cmd(trace, "a-root", 0.35), str(repo), bus_dir=bus_dir)
+        t1_sub, _ = db.enqueue_command(_trace_overlap_cmd(trace, "a-sub", 0.35), str(sub), bus_dir=bus_dir)
+        assert _wait_terminal(t1_root["task_id"], bus_dir)["status"] == "done"
+        assert _wait_terminal(t1_sub["task_id"], bus_dir)["status"] == "done"
+
+        # Case B: sub (probe_failed) runs first, root (ok) queued -> must serialize
+        t2_sub, _ = db.enqueue_command(_trace_overlap_cmd(trace, "b-sub", 0.35), str(sub), bus_dir=bus_dir)
+        t2_root, _ = db.enqueue_command(_trace_overlap_cmd(trace, "b-root", 0.35), str(repo), bus_dir=bus_dir)
+        assert _wait_terminal(t2_sub["task_id"], bus_dir)["status"] == "done"
+        assert _wait_terminal(t2_root["task_id"], bus_dir)["status"] == "done"
+    finally:
+        w.stop()
+        th.join(timeout=5)
+
+    events = {json.loads(line)["tag"]: json.loads(line) for line in trace.read_text().splitlines()}
+    assert not _intervals_overlap(events["a-root"], events["a-sub"])
+    assert not _intervals_overlap(events["b-sub"], events["b-root"])
+
+    # Direct DB check: quarantined /repo blocks conservative pending task at /repo/sub
+    bus_q = tmp_path / "bus_q"
+    db.init_db(bus_q)
+    t_q, _ = db.enqueue_command("echo blocked", str(sub), workspace_key=real_sub, bus_dir=bus_q)
+    conn = db.connect_db(bus_q)
+    try:
+        conn.execute(
+            """
+            INSERT INTO workspace_quarantine (workspace_key, task_id, pgid, quarantined_at, reason)
+            VALUES (?, 'task_1700000000_aaaaaaaa', 12345, ?, 'test quarantine');
+            """,
+            (real_repo, db.utc_now_iso()),
+        )
+    finally:
+        conn.close()
+    assert db.claim_next_task(bus_dir=bus_q, conservative_task_ids={t_q["task_id"]}) is None
+
+
+def test_worker_conservative_lock_retained_during_degraded_pending_completions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-6: Conservative running mark stays held throughout _pending_completions degraded mode."""
+    bus_dir = tmp_path / "bus"
+    repo = tmp_path / "deg-repo"
+    sub = repo / "sub"
+    child = sub / "child"
+    other = tmp_path / "deg-other"
+    child.mkdir(parents=True)
+    other.mkdir()
+    real_repo = db.canonicalize_cwd(str(repo))
+    real_sub = db.canonicalize_cwd(str(sub))
+    real_child = db.canonicalize_cwd(str(child))
+    real_other = db.canonicalize_cwd(str(other))
+
+    monkeypatch.setattr(
+        worker_mod.env,
+        "probe_workspace_key",
+        lambda cwd, env_path=None: worker_mod.env.WorkspaceProbeResult(
+            workspace_key=db.canonicalize_cwd(cwd),
+            status="probe_failed",
+            reason="git binary not found",
+        ),
+    )
+
+    real_complete = db.complete_task
+    fail_state = {"enabled": True, "target": None}
+    entered = threading.Event()
+
+    def _flaky_complete(*args: object, **kwargs: object):
+        tid = kwargs.get("task_id") if "task_id" in kwargs else args[0]
+        if fail_state["target"] and tid == fail_state["target"] and fail_state["enabled"]:
+            entered.set()
+            raise sqlite3.OperationalError("database is locked")
+        return real_complete(*args, **kwargs)
+
+    monkeypatch.setattr(db, "complete_task", _flaky_complete)
+
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+    w, th = _start_worker_thread(cfg)
+    try:
+        t_sub, _ = db.enqueue_command("echo sub-deg", str(sub), bus_dir=bus_dir)
+        fail_state["target"] = t_sub["task_id"]
+        assert entered.wait(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            hs = db.read_host_state(bus_dir)
+            if hs and hs.get("degraded") is True:
+                break
+            time.sleep(0.02)
+
+        with w._lock:
+            assert t_sub["task_id"] in w._pending_completions
+            cons_busy = set(w._conservative_running_workspaces.keys())
+            assert real_sub in cons_busy
+            assert t_sub["task_id"] in w._conservative_running_workspaces[real_sub]
+
+        # Even if claimed directly with conservative_busy_workspaces snapshot, ancestor/descendant are blocked
+        t_anc, _ = db.enqueue_command("echo anc", str(repo), workspace_key=real_repo, bus_dir=bus_dir)
+        t_desc, _ = db.enqueue_command("echo desc", str(child), workspace_key=real_child, bus_dir=bus_dir)
+        assert db.claim_next_task(bus_dir=bus_dir, conservative_busy_workspaces=cons_busy) is None
+        t_other, _ = db.enqueue_command("echo other", str(other), workspace_key=real_other, bus_dir=bus_dir)
+        claimed_other = db.claim_next_task(bus_dir=bus_dir, conservative_busy_workspaces=cons_busy)
+        assert claimed_other is not None and claimed_other["id"] == t_other["task_id"]
+        assert db.complete_task(t_other["task_id"], "done", 0, "ok", bus_dir=bus_dir) == "committed"
+
+        # Release fault -> degraded task flushes, clears conservative running mark, and waiting tasks complete
+        fail_state["enabled"] = False
+        assert _wait_terminal(t_sub["task_id"], bus_dir)["status"] == "done"
+        assert _wait_terminal(t_anc["task_id"], bus_dir)["status"] == "done"
+        assert _wait_terminal(t_desc["task_id"], bus_dir)["status"] == "done"
+        with w._lock:
+            assert w._conservative_running_workspaces == {}
+    finally:
+        fail_state["enabled"] = False
+        w.stop()
+        th.join(timeout=5)
+
+
+def test_worker_nested_worktree_still_runs_in_parallel_when_probe_succeeds(tmp_path: Path) -> None:
+    """P1-6 non-regression: Successful git probes allow /repo and /repo/.worktrees/wt-b to run concurrently."""
+    bus_dir = tmp_path / "bus"
+    repo = tmp_path / "nested-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    nested_wt = repo / ".worktrees" / "wt-b"
+    nested_wt.parent.mkdir()
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "nested-b", str(nested_wt)], check=True)
+
+    trace = tmp_path / "nested_trace.jsonl"
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+    w, th = _start_worker_thread(cfg)
+    try:
+        t_repo, _ = db.enqueue_command(_trace_overlap_cmd(trace, "repo", 0.45), str(repo), bus_dir=bus_dir)
+        t_wt, _ = db.enqueue_command(_trace_overlap_cmd(trace, "wt", 0.45), str(nested_wt), bus_dir=bus_dir)
+        assert _wait_terminal(t_repo["task_id"], bus_dir)["status"] == "done"
+        assert _wait_terminal(t_wt["task_id"], bus_dir)["status"] == "done"
+    finally:
+        w.stop()
+        th.join(timeout=5)
+
+    events = {json.loads(line)["tag"]: json.loads(line) for line in trace.read_text().splitlines()}
+    assert _intervals_overlap(events["repo"], events["wt"])
+
+
+def test_worker_max_workspace_probes_per_tick_and_stale_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-6: Per-tick probe cap limits unique cwd probes, reuses cache, drains all tasks, and prunes cancelled IDs."""
+    monkeypatch.setenv("AGY_MAX_WORKSPACE_PROBES_PER_TICK", "0")
+    assert WorkerConfig.from_env().max_workspace_probes_per_tick == 1
+    monkeypatch.setenv("AGY_MAX_WORKSPACE_PROBES_PER_TICK", "3")
+    assert WorkerConfig.from_env().max_workspace_probes_per_tick == 3
+
+    bus_dir = tmp_path / "bus"
+    dirs = [tmp_path / f"dir-{i}" for i in range(5)]
+    for d in dirs:
+        d.mkdir()
+
+    probed_calls: list[str] = []
+
+    def _counting_probe(cwd: str, env_path: str | None = None):
+        canon = db.canonicalize_cwd(cwd)
+        probed_calls.append(canon)
+        # Fail dir-0 so we also test stale _conservative_pending_tasks cleanup
+        if canon == db.canonicalize_cwd(str(dirs[0])):
+            return worker_mod.env.WorkspaceProbeResult(
+                workspace_key=canon,
+                status="probe_failed",
+                reason="transient error",
+            )
+        return worker_mod.env.WorkspaceProbeResult(workspace_key=canon, status="not_git")
+
+    monkeypatch.setattr(worker_mod.env, "probe_workspace_key", _counting_probe)
+
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.5,
+        max_workers=2,
+        max_workspace_probes_per_tick=2,
+        skip_shell_probe=True,
+        notify=False,
+    )
+    w = HostCommandWorker(cfg)
+    # Enqueue 6 tasks across 5 unique dirs, with dir-0 repeated at the end to verify cache reuse
+    tasks = [db.enqueue_command(f"echo t-{i}", str(dirs[i]), bus_dir=bus_dir)[0] for i in range(5)]
+    t_dup, _ = db.enqueue_command("echo t-dup", str(dirs[0]), bus_dir=bus_dir)
+    tasks.append(t_dup)
+
+    # First tick probes exactly 2 unique dirs (dir-0 and dir-1) and caches dir-0 for t_dup
+    has_more = w._sync_pending_workspace_keys()
+    assert has_more is True
+    assert probed_calls == [db.canonicalize_cwd(str(dirs[0])), db.canonicalize_cwd(str(dirs[1]))]
+    assert db.get_task(tasks[0]["task_id"], bus_dir=bus_dir)["workspace_key"] == db.canonicalize_cwd(str(dirs[0]))
+    assert db.get_task(t_dup["task_id"], bus_dir=bus_dir)["workspace_key"] == db.canonicalize_cwd(str(dirs[0]))
+    assert db.get_task(tasks[1]["task_id"], bus_dir=bus_dir)["workspace_key"] == db.canonicalize_cwd(str(dirs[1]))
+    assert db.get_task(tasks[2]["task_id"], bus_dir=bus_dir)["workspace_key"] is None
+    assert tasks[0]["task_id"] in w._conservative_pending_tasks
+    assert t_dup["task_id"] in w._conservative_pending_tasks
+
+    # Cancel tasks[0] before worker starts; next _sync_pending_workspace_keys must prune stale ID
+    db.cancel_task(tasks[0]["task_id"], bus_dir=bus_dir)
+    has_more_2 = w._sync_pending_workspace_keys()
+    assert has_more_2 is True
+    assert tasks[0]["task_id"] not in w._conservative_pending_tasks
+    assert t_dup["task_id"] in w._conservative_pending_tasks
+
+    # Remaining ticks via live worker complete all non-cancelled tasks without stalling
+    th = threading.Thread(target=w.run_forever, daemon=True)
+    th.start()
+    try:
+        for t in tasks[1:]:
+            assert _wait_terminal(t["task_id"], bus_dir, timeout=6.0)["status"] == "done"
+        assert db.get_task(tasks[0]["task_id"], bus_dir=bus_dir)["status"] == "cancelled"
+        assert w._conservative_pending_tasks == set()
+        assert w._conservative_running_workspaces == {}
+    finally:
+        w.stop()
+        th.join(timeout=5)
+
+
+def test_h1_restart_resets_pending_workspace_keys_and_preserves_conservative_mutex(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H1: Worker restart resets pending shell workspace_keys so probe_failed tasks re-register conservatively."""
+    bus_dir = tmp_path / "bus"
+    repo = tmp_path / "restart-repo"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+
+    monkeypatch.setattr(
+        worker_mod.env,
+        "probe_workspace_key",
+        lambda cwd, env_path=None: worker_mod.env.WorkspaceProbeResult(
+            workspace_key=db.canonicalize_cwd(cwd),
+            status="probe_failed",
+            reason="git unavailable",
+        ),
+    )
+
+    trace = tmp_path / "restart_trace.jsonl"
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+    t_root, _ = db.enqueue_command(_trace_overlap_cmd(trace, "root", 0.35), str(repo), bus_dir=bus_dir)
+    t_sub, _ = db.enqueue_command(_trace_overlap_cmd(trace, "sub", 0.35), str(sub), bus_dir=bus_dir)
+
+    # First Worker resolves fallback keys into SQLite, then exits before executing.
+    w1 = HostCommandWorker(cfg)
+    assert w1._sync_pending_workspace_keys() is False
+    assert db.get_task(t_root["task_id"], bus_dir=bus_dir)["workspace_key"] == db.canonicalize_cwd(str(repo))
+    assert t_root["task_id"] in w1._conservative_pending_tasks
+
+    # Also verify reset_pending_workspace_keys ignores non-pending and legacy agy rows.
+    conn = db.connect_db(bus_dir)
+    try:
+        conn.execute(
+            """
+            INSERT INTO tasks (id, kind, prompt, cwd, mode, use_sandbox, status, log_path, workspace_key, created_at, updated_at)
+            VALUES ('task_1700000900_00000001', 'agy', 'old', ?, 'accept-edits', 1, 'done', '/tmp/o.log', ?, '2026-01-01T00:00:00.000+00:00', '2026-01-01T00:00:00.000+00:00');
+            """,
+            (str(repo), db.canonicalize_cwd(str(repo))),
+        )
+    finally:
+        conn.close()
+
+    # Brand-new Worker #2 has empty in-memory conservative sets; startup reset must re-probe both tasks.
+    w2, th2 = _start_worker_thread(cfg)
+    try:
+        assert _wait_terminal(t_root["task_id"], bus_dir, timeout=6.0)["status"] == "done"
+        assert _wait_terminal(t_sub["task_id"], bus_dir, timeout=6.0)["status"] == "done"
+    finally:
+        w2.stop()
+        th2.join(timeout=5)
+
+    events = {json.loads(line)["tag"]: json.loads(line) for line in trace.read_text().splitlines()}
+    assert not _intervals_overlap(events["root"], events["sub"])
+    assert db.get_task("task_1700000900_00000001", bus_dir=bus_dir)["workspace_key"] == db.canonicalize_cwd(str(repo))
+
+
+def test_h1_quarantine_conservative_and_recovered_root_exclusion_and_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H1: Quarantined fallback subdir blocks parent repo both while git fails and after git recovers."""
+    bus_dir = tmp_path / "bus"
+    repo = tmp_path / "q-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    sub = repo / "sub"
+    sub.mkdir()
+    nested_wt = repo / ".worktrees" / "wt-b"
+    nested_wt.parent.mkdir()
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "q-wt", str(nested_wt)], check=True)
+
+    real_repo = db.canonicalize_cwd(str(repo))
+    real_sub = db.canonicalize_cwd(str(sub))
+    real_probe = worker_mod.env.probe_workspace_key
+
+    orphan = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        db.init_db(bus_dir)
+        conn = db.connect_db(bus_dir)
+        try:
+            conn.execute(
+                """
+                INSERT INTO workspace_quarantine (workspace_key, task_id, pgid, quarantined_at, reason)
+                VALUES (?, 'task_1700000901_deadbeef', ?, ?, 'orphan test');
+                """,
+                (real_sub, orphan.pid, db.utc_now_iso()),
+            )
+        finally:
+            conn.close()
+
+        # Case 1: git still fails for quarantined /repo/sub -> blocks resolved /repo task conservatively
+        probe_calls: list[str] = []
+
+        def _fail_sub(cwd: str, env_path: str | None = None):
+            canon = db.canonicalize_cwd(cwd)
+            probe_calls.append(canon)
+            if canon == real_sub:
+                return worker_mod.env.WorkspaceProbeResult(
+                    workspace_key=real_sub,
+                    status="probe_failed",
+                    reason="dubious ownership",
+                )
+            return real_probe(cwd, env_path=env_path)
+
+        monkeypatch.setattr(worker_mod.env, "probe_workspace_key", _fail_sub)
+        cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+        w1, th1 = _start_worker_thread(cfg)
+        try:
+            t_repo, _ = db.enqueue_command("echo blocked-by-q", str(repo), bus_dir=bus_dir)
+            time.sleep(0.3)
+            assert db.get_task(t_repo["task_id"], bus_dir=bus_dir)["status"] == "pending"
+
+            # Cache check: repeated _sync_quarantine_workspace_probes() does NOT re-probe unchanged key
+            before_count = probe_calls.count(real_sub)
+            assert w1._sync_quarantine_workspace_probes() is False
+            assert probe_calls.count(real_sub) == before_count
+
+            # refresh-env invalidates quarantine probe cache so next sync re-probes
+            w1._refresh_env()
+            assert w1._sync_quarantine_workspace_probes() is False
+            assert probe_calls.count(real_sub) == before_count + 1
+        finally:
+            w1.stop()
+            th1.join(timeout=5)
+
+        # Case 2: git recovers on restart -> /repo/sub resolves to git_root=/repo, still blocks /repo
+        # while healthy nested worktree /repo/.worktrees/wt-b runs immediately.
+        monkeypatch.setattr(worker_mod.env, "probe_workspace_key", real_probe)
+        w2, th2 = _start_worker_thread(cfg)
+        try:
+            t_wt, _ = db.enqueue_command("echo wt-ok", str(nested_wt), bus_dir=bus_dir)
+            assert _wait_terminal(t_wt["task_id"], bus_dir, timeout=5.0)["status"] == "done"
+            time.sleep(0.25)
+            assert db.get_task(t_repo["task_id"], bus_dir=bus_dir)["status"] == "pending"
+            assert real_repo in w2._quarantine_extra_busy_workspaces
+
+            # Once orphan exits, quarantine clears and /repo task completes.
+            orphan.terminate()
+            orphan.wait(timeout=3)
+            assert _wait_terminal(t_repo["task_id"], bus_dir, timeout=5.0)["status"] == "done"
+            assert w2._quarantine_extra_busy_workspaces == set()
+            assert w2._quarantine_conservative_workspaces == set()
+        finally:
+            w2.stop()
+            th2.join(timeout=5)
+    finally:
+        if orphan.poll() is None:
+            orphan.terminate()
+            orphan.wait(timeout=3)
+
+
+def test_m1_unstatable_cwd_never_stalls_worker_dispatch(tmp_path: Path) -> None:
+    """M1: Unstatable cwd (0000 parent / 300-char segment) fails cleanly without stalling other tasks."""
+    bus_dir = tmp_path / "bus"
+    ok_dir = tmp_path / "ok_dir"
+    ok_dir.mkdir()
+    long_dir = str(tmp_path / ("z" * 300))
+
+    locked_parent = tmp_path / "locked_parent"
+    locked_parent.mkdir()
+    locked_sub = locked_parent / "sub"
+    locked_sub.mkdir()
+
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+    chmod_applied = False
+    if os.geteuid() != 0:
+        os.chmod(locked_parent, 0o000)
+        chmod_applied = True
+    try:
+        t_long, _ = db.enqueue_command("echo long", long_dir, bus_dir=bus_dir)
+        t_locked = (
+            db.enqueue_command("echo locked", str(locked_sub), bus_dir=bus_dir)[0]
+            if chmod_applied
+            else None
+        )
+        t_ok, _ = db.enqueue_command("echo ok-runs", str(ok_dir), bus_dir=bus_dir)
+
+        w, th = _start_worker_thread(cfg)
+        try:
+            assert _wait_terminal(t_ok["task_id"], bus_dir, timeout=5.0)["status"] == "done"
+            assert _wait_terminal(t_long["task_id"], bus_dir, timeout=5.0)["status"] == "failed"
+            if t_locked is not None:
+                assert _wait_terminal(t_locked["task_id"], bus_dir, timeout=5.0)["status"] == "failed"
+        finally:
+            w.stop()
+            th.join(timeout=5)
+    finally:
+        if chmod_applied:
+            os.chmod(locked_parent, 0o700)
+
+
+def test_l1_execute_task_finalize_enospc_and_corrupt_timeout_release_conservative_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L1: Exceptions in writer.finalize (ENOSPC) or bad timeout_seconds never leak conservative locks."""
+    import errno
+
+    bus_dir = tmp_path / "bus"
+    repo = tmp_path / "enospc-repo"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+
+    monkeypatch.setattr(
+        worker_mod.env,
+        "probe_workspace_key",
+        lambda cwd, env_path=None: worker_mod.env.WorkspaceProbeResult(
+            workspace_key=db.canonicalize_cwd(cwd),
+            status="probe_failed",
+            reason="git unavailable",
+        ),
+    )
+
+    real_finalize = worker_mod.output.BoundedLogWriter.finalize
+    target: dict[str, str | None] = {"tid": None}
+
+    def _enospc_finalize(self, *args, **kwargs):
+        if target["tid"] and self.task_id == target["tid"]:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_finalize(self, *args, **kwargs)
+
+    monkeypatch.setattr(worker_mod.output.BoundedLogWriter, "finalize", _enospc_finalize)
+
+    cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+    w, th = _start_worker_thread(cfg)
+    try:
+        t_root, _ = db.enqueue_command("echo disk-full", str(repo), bus_dir=bus_dir)
+        target["tid"] = t_root["task_id"]
+        r_root = _wait_terminal(t_root["task_id"], bus_dir, timeout=5.0)
+        assert r_root["status"] == "failed"
+        assert r_root["exit_code"] == -1
+        assert "No space left on device" in (r_root["summary"] or "")
+        with w._lock:
+            assert w._busy_workspaces == set()
+            assert w._conservative_running_workspaces == {}
+            assert w._running_task_ids == set()
+
+        # Subsequent task in child directory runs cleanly (lock was not leaked)
+        t_sub, _ = db.enqueue_command("echo child-ok", str(sub), bus_dir=bus_dir)
+        assert _wait_terminal(t_sub["task_id"], bus_dir, timeout=5.0)["status"] == "done"
+
+        # Direct execute_task with corrupt timeout_seconds also falls back cleanly and releases locks
+        t_bad, _ = db.enqueue_command("echo bad-to", str(repo), bus_dir=bus_dir)
+        db.update_task_workspace_keys({t_bad["task_id"]: db.canonicalize_cwd(str(repo))}, bus_dir=bus_dir)
+        bad_row = db.claim_next_task(bus_dir=bus_dir)
+        assert bad_row is not None and bad_row["id"] == t_bad["task_id"]
+        with w._lock:
+            w._busy_workspaces.add(db.canonicalize_cwd(str(repo)))
+            w._conservative_running_workspaces.setdefault(db.canonicalize_cwd(str(repo)), set()).add(t_bad["task_id"])
+            w._running_task_ids.add(t_bad["task_id"])
+        corrupt = dict(bad_row, timeout_seconds="not-an-int")
+        w.execute_task(corrupt)
+        r_bad = db.get_task(t_bad["task_id"], bus_dir=bus_dir)
+        assert r_bad is not None and r_bad["status"] == "failed"
+        with w._lock:
+            assert db.canonicalize_cwd(str(repo)) not in w._busy_workspaces
+            assert w._conservative_running_workspaces == {}
+            assert t_bad["task_id"] not in w._running_task_ids
+    finally:
+        w.stop()
+        th.join(timeout=5)
+
+
+@pytest.mark.parametrize("raw_value", ["abc", "", "2.5", "   "])
+def test_l3_invalid_max_workspace_probes_per_tick_falls_back_with_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    raw_value: str,
+) -> None:
+    """L3: Non-integer AGY_MAX_WORKSPACE_PROBES_PER_TICK warns and falls back to default 16."""
+    monkeypatch.setenv("AGY_MAX_WORKSPACE_PROBES_PER_TICK", raw_value)
+    with caplog.at_level(logging.WARNING, logger="agy_bus.worker"):
+        cfg = WorkerConfig.from_env()
+    assert cfg.max_workspace_probes_per_tick == worker_mod.DEFAULT_MAX_WORKSPACE_PROBES_PER_TICK == 16
+    assert any("AGY_MAX_WORKSPACE_PROBES_PER_TICK" in r.message for r in caplog.records)
+
+
+def test_quarantined_deleted_subdir_keeps_conservative_parent_exclusion(tmp_path: Path) -> None:
+    """Low #2: Quarantined subdir deleted before restart keeps conservative exclusion on parent repo."""
+    bus_dir = tmp_path / "bus"
+    repo = tmp_path / "del-q-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    sub = repo / "sub"
+    sub.mkdir()
+    real_sub = db.canonicalize_cwd(str(sub))
+
+    orphan = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        db.init_db(bus_dir)
+        conn = db.connect_db(bus_dir)
+        try:
+            conn.execute(
+                """
+                INSERT INTO workspace_quarantine (workspace_key, task_id, pgid, quarantined_at, reason)
+                VALUES (?, 'task_1700000902_deadbeef', ?, ?, 'deleted subdir orphan');
+                """,
+                (real_sub, orphan.pid, db.utc_now_iso()),
+            )
+        finally:
+            conn.close()
+
+        # Delete the quarantined subdir before restarting Worker
+        sub.rmdir()
+
+        cfg = WorkerConfig(bus_dir=bus_dir, poll_interval=0.05, max_workers=2, skip_shell_probe=True, notify=False)
+        w, th = _start_worker_thread(cfg)
+        try:
+            t_repo, _ = db.enqueue_command("echo blocked-by-deleted-q", str(repo), bus_dir=bus_dir)
+            time.sleep(0.3)
+            assert db.get_task(t_repo["task_id"], bus_dir=bus_dir)["status"] == "pending"
+            assert real_sub in w._quarantine_conservative_workspaces
+
+            # Either unlock or orphan exit releases parent repo; test orphan exit here
+            orphan.terminate()
+            orphan.wait(timeout=3)
+            assert _wait_terminal(t_repo["task_id"], bus_dir, timeout=5.0)["status"] == "done"
+            assert w._quarantine_conservative_workspaces == set()
+        finally:
+            w.stop()
+            th.join(timeout=5)
+    finally:
+        if orphan.poll() is None:
+            orphan.terminate()
+            orphan.wait(timeout=3)

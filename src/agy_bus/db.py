@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Literal
 
+from agy_bus.env import paths_overlap
+
 CURRENT_SCHEMA_VERSION = 2
 _V2_REQUIRED_COLUMNS: tuple[str, ...] = (
     "queue_expires_at",
@@ -757,6 +759,30 @@ def update_task_workspace_keys(updates: dict[str, str], bus_dir: str | Path | No
             raise
 
 
+def reset_pending_workspace_keys(bus_dir: str | Path | None = None) -> int:
+    """Reset persisted workspace_key to NULL for pending shell tasks so restarts re-probe."""
+    now = utc_now_iso()
+    with _db_conn(bus_dir) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET workspace_key = NULL, updated_at = ?
+                WHERE status = 'pending'
+                  AND kind = 'shell'
+                  AND workspace_key IS NOT NULL;
+                """,
+                (now,),
+            )
+            count = cur.rowcount
+            conn.execute("COMMIT;")
+            return count
+        except Exception:
+            _safe_rollback(conn)
+            raise
+
+
 def reject_legacy_tasks(bus_dir: str | Path | None = None) -> int:
     """Fail any pending non-shell legacy tasks so they are never executed via bash."""
     now = utc_now_iso()
@@ -858,9 +884,13 @@ def claim_next_task(
     busy_workspaces: Iterable[str] = (),
     default_ttl_seconds: int | None = None,
     bus_dir: str | Path | None = None,
+    conservative_busy_workspaces: Iterable[str] = (),
+    conservative_task_ids: Iterable[str] = (),
 ) -> dict[str, Any] | None:
     """Atomically claim the oldest runnable pending shell task whose workspace_key is resolved, free, and unquarantined."""
     busy_set = {canonicalize_cwd(w) for w in busy_workspaces if w}
+    conservative_busy_set = {canonicalize_cwd(w) for w in conservative_busy_workspaces if w}
+    conservative_tids = set(conservative_task_ids)
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat(timespec="milliseconds")
 
@@ -902,9 +932,17 @@ def claim_next_task(
                 ws = row["workspace_key"]
                 if not ws:
                     continue
-                if canonicalize_cwd(ws) not in busy_set:
-                    selected = row
-                    break
+                canon_ws = canonicalize_cwd(ws)
+                if canon_ws in busy_set:
+                    continue
+                if row["id"] in conservative_tids and any(
+                    paths_overlap(canon_ws, busy_ws) for busy_ws in busy_set
+                ):
+                    continue
+                if any(paths_overlap(canon_ws, cb_ws) for cb_ws in conservative_busy_set):
+                    continue
+                selected = row
+                break
 
             if selected is None:
                 conn.execute("COMMIT;")
@@ -1073,9 +1111,10 @@ def list_tasks(
     limit: int = 10,
     status: str | None = None,
     cwd: str | None = None,
+    workspace: str | None = None,
     bus_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """List recent tasks ordered by creation time descending with optional status and cwd filters."""
+    """List recent tasks ordered by creation time descending with optional status, cwd, and workspace filters."""
     if status is not None and status not in VALID_STATUSES:
         raise ValueError(f"status must be one of {VALID_STATUSES}, got: {status!r}")
     safe_limit = max(1, min(int(limit), 200))
@@ -1088,6 +1127,9 @@ def list_tasks(
     if cwd is not None and cwd.strip():
         clauses.append("cwd = ?")
         params.append(canonicalize_cwd(cwd))
+    if workspace is not None and workspace.strip():
+        clauses.append("workspace_key = ?")
+        params.append(canonicalize_cwd(workspace))
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(safe_limit)

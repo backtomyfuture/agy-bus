@@ -1107,7 +1107,7 @@ def test_get_host_info_full_runtime_and_offline_unknowns(
         time.sleep(0.25)
         return {"ok": True, "cwd": cwd, "include_path": include_path}, False
 
-    def _slow_list(limit: int, status: str, cwd: str) -> list[dict[str, Any]]:
+    def _slow_list(limit: int, status: str, cwd: str, workspace: str = "") -> list[dict[str, Any]]:
         time.sleep(0.25)
         return []
 
@@ -2437,3 +2437,116 @@ def test_cli_doctor_symlink_loops_unicode_schema_error_and_blob_quarantine(
     assert bpayload["ok"] is True
     assert len(bpayload["quarantined_workspaces"]) == 1
     assert "blob_ws" in bpayload["quarantined_workspaces"][0]["workspace_key"]
+
+
+def test_list_tasks_workspace_filter_and_cli_status_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C6: list_tasks(workspace=...) and `agy-bus status --workspace` filter exact workspace_key without breaking cwd."""
+    bus_dir = tmp_path / "bus"
+    repo = tmp_path / "ws-repo"
+    sub = repo / "packages" / "app"
+    wt2 = tmp_path / "ws-wt2"
+    sub.mkdir(parents=True)
+    wt2.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    db.init_db(bus_dir)
+
+    real_repo = db.canonicalize_cwd(str(repo))
+    real_sub = db.canonicalize_cwd(str(sub))
+    real_wt2 = db.canonicalize_cwd(str(wt2))
+
+    # 1. Resolved tasks in repo (root done, subdir failed) and wt2 (done)
+    t_root, _ = db.enqueue_command("echo root", str(repo), workspace_key=real_repo, bus_dir=bus_dir)
+    t_sub, _ = db.enqueue_command("echo sub", str(sub), workspace_key=real_repo, bus_dir=bus_dir)
+    t_wt2, _ = db.enqueue_command("echo wt2", str(wt2), workspace_key=real_wt2, bus_dir=bus_dir)
+
+    for tid, final_status, ec in (
+        (t_root["task_id"], "done", 0),
+        (t_sub["task_id"], "failed", 1),
+        (t_wt2["task_id"], "done", 0),
+    ):
+        claimed = db.claim_next_task(bus_dir=bus_dir)
+        assert claimed is not None and claimed["id"] == tid
+        assert db.complete_task(tid, final_status, ec, tid, bus_dir=bus_dir) == "committed"
+
+    # 2. Unresolved pending task (workspace_key=NULL) and historical v0.3 row (workspace_key=NULL)
+    t_unresolved, _ = db.enqueue_command("echo pending", str(repo), bus_dir=bus_dir)
+    conn = db.connect_db(bus_dir)
+    try:
+        conn.execute(
+            """
+            INSERT INTO tasks (id, kind, prompt, cwd, mode, use_sandbox, status, exit_code, summary,
+                               log_path, workspace_key, created_at, updated_at)
+            VALUES ('task_1700000001_000000aa', 'agy', 'legacy', ?, 'accept-edits', 1, 'done', 0, 'ok',
+                    '/tmp/legacy.log', NULL, '2026-01-01T00:00:00.000+00:00', '2026-01-01T00:00:01.000+00:00');
+            """,
+            (real_repo,),
+        )
+    finally:
+        conn.close()
+
+    # workspace filter aggregates across subdirs, excludes wt2, unresolved pending, and legacy NULL workspace_key
+    ws_items = _parse_tool_list(asyncio.run(mcp_server.list_tasks(limit=20, workspace=str(repo))))
+    assert {item["task_id"] for item in ws_items} == {t_root["task_id"], t_sub["task_id"]}
+
+    # cwd filter remains exact match and still includes unresolved & legacy tasks at that exact cwd
+    cwd_items = _parse_tool_list(asyncio.run(mcp_server.list_tasks(limit=20, cwd=str(repo))))
+    assert {item["task_id"] for item in cwd_items} == {
+        t_root["task_id"],
+        t_unresolved["task_id"],
+        "task_1700000001_000000aa",
+    }
+
+    # Combination AND semantics: workspace + cwd + status
+    combo_sub = _parse_tool_list(
+        asyncio.run(mcp_server.list_tasks(limit=20, workspace=str(repo), cwd=str(sub), status="failed"))
+    )
+    assert [item["task_id"] for item in combo_sub] == [t_sub["task_id"]]
+
+    combo_empty = _parse_tool_list(
+        asyncio.run(mcp_server.list_tasks(limit=20, workspace=str(repo), cwd=str(sub), status="done"))
+    )
+    assert combo_empty == []
+
+    # Invalid control chars / lone UTF-16 surrogates in cwd or workspace -> isError=True invalid_parameters
+    for bad_val in (f"{repo}\n", f"{repo}\x00", f"{repo}/\ud800"):
+        bad_ws = asyncio.run(mcp_server.list_tasks(workspace=bad_val))
+        assert bad_ws.isError is True
+        assert _parse_tool_json(bad_ws)["error"] == "invalid_parameters"
+        bad_cwd = asyncio.run(mcp_server.list_tasks(cwd=bad_val))
+        assert bad_cwd.isError is True
+        assert _parse_tool_json(bad_cwd)["error"] == "invalid_parameters"
+
+    # CLI end-to-end: `agy-bus status --workspace DIR`
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["status", "--limit", "20", "--workspace", str(repo)])
+    assert exc_info.value.code == 0
+    cli_out = capsys.readouterr().out
+    assert t_root["task_id"] in cli_out
+    assert t_sub["task_id"] in cli_out
+    assert t_wt2["task_id"] not in cli_out
+    assert t_unresolved["task_id"] not in cli_out
+    assert "task_1700000001_000000aa" not in cli_out
+
+    # CLI end-to-end: `agy-bus status --workspace DIR --cwd SUB`
+    with pytest.raises(SystemExit) as exc_info2:
+        cli.main(["status", "--limit", "20", "--workspace", str(repo), "--cwd", str(sub)])
+    assert exc_info2.value.code == 0
+    cli_out2 = capsys.readouterr().out
+    assert t_sub["task_id"] in cli_out2
+    assert t_root["task_id"] not in cli_out2
+    assert real_sub in cli_out2
+
+    # L4: Invalid control chars / lone UTF-16 surrogates in CLI `--workspace` / `--cwd` exit 1 cleanly
+    for bad_flag_val in (f"{repo}\n", f"{repo}\x00", f"{repo}/\ud800"):
+        for flag in ("--workspace", "--cwd"):
+            with pytest.raises(SystemExit) as bad_exc:
+                cli.main(["status", flag, bad_flag_val])
+            assert bad_exc.value.code == 1
+            captured = capsys.readouterr()
+            assert captured.out == ""
+            assert "Error:" in captured.err
+            assert "Traceback" not in captured.err

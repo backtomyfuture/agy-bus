@@ -146,7 +146,7 @@ agy-bus doctor
 | `get_task_status` | `task_id`, `wait_seconds=0` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | 非阻塞异步等待（`50ms → 100ms → 250ms`），返回状态、`exit_code`、去 ANSI 有界 `summary`、`next_read` 与 `hint`。 |
 | `read_task_output` | `task_id`, `start_line=0`, `end_line=0`, `search=""`, `context_lines=3`, `max_chars=4000`, `cursor=""` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | 读取 1-based 行切片或字面搜索匹配，支持游标确定性分页（含实时无换行 `partial` 读取）；截断失败任务传 `start_line=0` 自动定位错误证据窗口。 |
 | `cancel_task` | `task_id` | `readOnly=false`, `destructive=true`, `idempotent=true`, `openWorld=false` | 立即取消 `pending` 任务，或终止 `running` 任务的 POSIX 进程组（`SIGTERM → SIGKILL`；不覆盖显式调用 `setsid` 脱离进程组的后代进程）。 |
-| `list_tasks` | `limit=10`, `status=""`, `cwd=""` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | 按 `status` / `cwd` 查询最近任务，用于 MCP 重连或超时后的恢复核对。 |
+| `list_tasks` | `limit=10`, `status=""`, `cwd=""`, `workspace=""` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | 按 `status`、精确 `cwd` 或已解析的 `workspace_key` 根查询最近任务，用于 MCP 重连或超时后的恢复核对。`workspace` 仅精确匹配已落库的 `workspace_key`，尚未被 Worker 解析的 `pending` 任务及缺少 `workspace_key` 的 v0.3 历史任务不会命中 `workspace=...`；精确目录过滤请继续使用 `cwd=...`。 |
 | `get_host_info` | `cwd=""`, `include_path=false` | `readOnly=true`, `destructive=false`, `idempotent=true`, `openWorld=false` | 零子进程实时诊断：Worker 存活与心跳、主版本兼容性、`bus_dir`、`allow_host_commands`、`env_source`、`cwd_allowed` 与纯 `shutil.which` 工具路径解析（`git`/`gh`/`node`/`npm`/`python3`/`uv`）。 |
 
 **MCP `isError` 错误契约：**
@@ -256,7 +256,7 @@ agy-bus doctor
 
 ```bash
 agy-bus doctor [--json]     # 全面体检：Python、库权限、遗留任务、Worker 存活、工具路径、plist 漂移
-agy-bus status [--cwd DIR]  # 查看 Worker 状态与最近任务
+agy-bus status [--cwd DIR] [--workspace DIR]  # 查看 Worker 状态与最近任务
 agy-bus logs [task_id]      # 跟踪 Worker/MCP 日志或查看指定任务日志
 agy-bus install-service     # 渲染（自动保留用户自定义环境变量）并加载 v2.0 LaunchAgent plist
 agy-bus refresh-env         # 通知运行中的 Worker 重新探测白名单登录 Shell 环境
@@ -273,7 +273,8 @@ agy-bus worker | mcp        # 前台运行 Worker 或 stdio MCP 服务
 | :--- | :--- | :--- |
 | `AGY_BUS_DIR` | `<项目目录>/.agy_bus` | 运行时状态目录（`bus.db`、`host_state.json`、`worker.lock`、`logs/`） |
 | `AGY_POLL_INTERVAL` | `0.5` | 空闲轮询上限秒数（活跃期自适应 `0.05 → 0.1 → 0.25 → 0.5s`） |
-| `AGY_MAX_WORKERS` | `2` | 跨不同 Git 工作树根的最大并发任务数 |
+| `AGY_MAX_WORKERS` | `2` | 跨不同 Git 工作树根的最大并发任务数（某任务 Git 探测失败时对其父子目录保守串行） |
+| `AGY_MAX_WORKSPACE_PROBES_PER_TICK` | `16` | 单轮轮询最多探测 Git 工作树根的唯一待处理 `cwd` 数量（`>= 1`），超出部分延后至下一短轮询周期 |
 | `AGY_TASK_TIMEOUT` | `120` | 仅当任务记录缺少显式超时时生效的 Worker 侧回退值（整数 `>= 1` 秒，无 3600 上限）。MCP `run_host_command` 省略 `timeout_seconds` 时固定使用 `120s`（显式传参校验范围 `1..3600` 秒）；若迁移自 v0.3 的 plist 保留了 `AGY_TASK_TIMEOUT=1800`，`agy-bus doctor` 会给出非阻断提示而非静默篡改 |
 | `AGY_QUEUE_TTL` | `300` | 排队最大存活秒数，超时自动取消 |
 | `AGY_HEARTBEAT_INTERVAL` | `20.0` | Worker 刷新 `host_state.json` 心跳间隔秒数（`>= 1.0`） |

@@ -363,7 +363,31 @@ def _cmd_doctor(as_json: bool = False) -> int:
     return 0 if db_ok else 1
 
 
-def _cmd_status(limit: int, status: str | None, cwd: str | None) -> int:
+def _validate_status_filter_path(value: str | None, flag: str) -> str | None:
+    if not value:
+        return None
+    try:
+        if mcp_server._has_control_chars(value):
+            raise ValueError(f"{flag} must not contain control characters")
+        value.encode("utf-8")
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError(f"Invalid {flag}: {exc}") from exc
+    return value
+
+
+def _cmd_status(
+    limit: int,
+    status: str | None,
+    cwd: str | None,
+    workspace: str | None = None,
+) -> int:
+    try:
+        safe_cwd = _validate_status_filter_path(cwd, "--cwd")
+        safe_workspace = _validate_status_filter_path(workspace, "--workspace")
+    except (UnicodeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     bus_dir = db.get_bus_dir()
     state = db.read_host_state(bus_dir)
     worker_alive, hb_age = mcp_server._compute_worker_liveness(state)
@@ -376,7 +400,17 @@ def _cmd_status(limit: int, status: str | None, cwd: str | None) -> int:
         for q in quarantined:
             print(f"  - {q['workspace_key']} (task={q['task_id']}, pgid={q['pgid']})")
 
-    tasks = db.list_tasks(limit=limit, status=status or None, cwd=cwd or None, bus_dir=bus_dir)
+    try:
+        tasks = db.list_tasks(
+            limit=limit,
+            status=status or None,
+            cwd=safe_cwd,
+            workspace=safe_workspace,
+            bus_dir=bus_dir,
+        )
+    except (UnicodeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if not tasks:
         print("No tasks found.")
         return 0
@@ -613,6 +647,7 @@ def main(argv: list[str] | None = None) -> None:
     p_status.add_argument("--limit", type=int, default=10, help="Max tasks to show (default: 10).")
     p_status.add_argument("--status", default="", help="Filter by status.")
     p_status.add_argument("--cwd", default="", help="Filter by working directory.")
+    p_status.add_argument("--workspace", default="", help="Filter by resolved workspace_key root.")
 
     p_logs = sub.add_parser("logs", help="View recent Worker logs or a specific task log.")
     p_logs.add_argument("task_id", nargs="?", default=None, help="Optional task_id to inspect.")
@@ -643,7 +678,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "doctor":
         sys.exit(_cmd_doctor(as_json=args.as_json))
     elif args.command == "status":
-        sys.exit(_cmd_status(args.limit, args.status or None, args.cwd or None))
+        sys.exit(_cmd_status(args.limit, args.status or None, args.cwd or None, args.workspace or None))
     elif args.command == "logs":
         sys.exit(_cmd_logs(args.task_id, args.lines))
     elif args.command == "clean":
