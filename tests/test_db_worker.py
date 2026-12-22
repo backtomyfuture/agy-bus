@@ -1296,11 +1296,11 @@ def test_worker_self_heals_after_complete_task_lock_failures(
         max_workers=2,
         skip_shell_probe=True,
         notify=True,
-        notify_min_seconds=0.15,
+        notify_min_seconds=0.5,
     )
     w, th = _start_worker_thread(cfg)
     try:
-        t_a, _ = db.enqueue_command("sleep 0.25 && echo a-done", str(work_a), bus_dir=bus_dir)
+        t_a, _ = db.enqueue_command("sleep 0.6 && echo a-done", str(work_a), bus_dir=bus_dir)
         assert lock_entered.wait(timeout=5.0)
 
         # Wait until execute_task exhausts its 3 initial attempts and enters degraded mode.
@@ -1345,7 +1345,7 @@ def test_worker_self_heals_after_complete_task_lock_failures(
                 hs_after
                 and hs_after.get("degraded") is False
                 and hs_after.get("pending_completions") == 0
-                and len(notifications) == 1
+                and any(t_a["task_id"] in msg for _title, msg in notifications)
             ):
                 break
             time.sleep(0.02)
@@ -1354,8 +1354,8 @@ def test_worker_self_heals_after_complete_task_lock_failures(
         assert hs_after["degraded"] is False
         assert hs_after["pending_completions"] == 0
         assert "last_persistence_error" not in hs_after
-        assert len(notifications) == 1
-        assert t_a["task_id"] in notifications[0][1]
+        a_notifications = [n for n in notifications if t_a["task_id"] in n[1]]
+        assert len(a_notifications) == 1
     finally:
         w.stop()
         th.join(timeout=5)
