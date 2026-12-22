@@ -854,6 +854,7 @@ def read_output(
                         for val, raw_field in zip(
                             (resolved_start, resolved_end, limit, pos, line, col, through),
                             num_fields,
+                            strict=True,
                         )
                     ):
                         raise ValueError
