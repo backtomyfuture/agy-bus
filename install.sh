@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH
 
-REPO_URL="https://github.com/backtomyfuture/agy-bus.git"
-TARBALL_URL="https://github.com/backtomyfuture/agy-bus/archive/refs/heads/main.tar.gz"
+REPO_URL="${AGY_BUS_REPO_URL:-https://github.com/backtomyfuture/agy-bus.git}"
+TARBALL_URL="${AGY_BUS_TARBALL_URL:-https://github.com/backtomyfuture/agy-bus/archive/refs/heads/main.tar.gz}"
 UV_INSTALL_URL="https://astral.sh/uv/install.sh"
 
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -94,18 +95,101 @@ bootstrap_uv() {
 
 resolve_abs_path() {
   local p="$1"
-  if [[ "$p" == "~"* ]]; then
+  if [[ "$p" == "~" || "$p" == "~/"* ]]; then
     p="${p/#\~/$HOME}"
   fi
   if [[ -d "$p" ]]; then
-    (cd "$p" && pwd)
+    (cd -- "$p" && pwd) || return 1
   else
-    local parent base
-    parent="$(dirname "$p")"
-    base="$(basename "$p")"
-    mkdir -p "$parent"
-    echo "$(cd "$parent" && pwd)/$base"
+    local parent base parent_abs
+    parent="$(dirname -- "$p")" || return 1
+    base="$(basename -- "$p")" || return 1
+    mkdir -p -- "$parent" || return 1
+    parent_abs="$(cd -- "$parent" && pwd)" || return 1
+    if [[ "$parent_abs" == "/" ]]; then
+      printf '/%s\n' "$base"
+    else
+      printf '%s/%s\n' "$parent_abs" "$base"
+    fi
   fi
+}
+
+is_agy_bus_project_dir() {
+  local dir="$1"
+  [[ -d "$dir" && -f "$dir/pyproject.toml" && -f "$dir/src/agy_bus/__init__.py" ]] || return 1
+  awk '
+    /^[[:space:]]*\[project\][[:space:]]*$/ { in_project=1; next }
+    /^[[:space:]]*\[/ { in_project=0 }
+    in_project && /^[[:space:]]*name[[:space:]]*=[[:space:]]*"agy-bus"[[:space:]]*$/ { found=1; exit 0 }
+    END { exit(found ? 0 : 1) }
+  ' "$dir/pyproject.toml"
+}
+
+normalize_git_url() {
+  local url="$1"
+  url="${url%/}"
+  url="${url%.git}"
+  printf '%s' "$url"
+}
+
+is_expected_repo_url() {
+  local origin_url="$1"
+  local norm_origin norm_repo origin_lower
+  norm_origin="$(normalize_git_url "$origin_url")"
+  norm_repo="$(normalize_git_url "$REPO_URL")"
+  if [[ -n "$norm_repo" && "$norm_origin" == "$norm_repo" ]]; then
+    return 0
+  fi
+  origin_lower="$(printf '%s' "$norm_origin" | tr '[:upper:]' '[:lower:]')"
+  case "$origin_lower" in
+    https://github.com/backtomyfuture/agy-bus|\
+    git@github.com:backtomyfuture/agy-bus|\
+    ssh://git@github.com/backtomyfuture/agy-bus)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+_TARBALL_STAGE_DIR=""
+cleanup_tarball_stage() {
+  if [[ -n "${_TARBALL_STAGE_DIR:-}" && -d "$_TARBALL_STAGE_DIR" ]]; then
+    rm -rf "$_TARBALL_STAGE_DIR"
+  fi
+  _TARBALL_STAGE_DIR=""
+}
+
+install_from_tarball() {
+  local target_dir="$1"
+  local entry name name_lower dest
+  _TARBALL_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agy-bus-stage.XXXXXX")"
+  trap cleanup_tarball_stage EXIT
+
+  download_to_stdout "$TARBALL_URL" | tar -xz -C "$_TARBALL_STAGE_DIR" --strip-components=1
+
+  if ! is_agy_bus_project_dir "$_TARBALL_STAGE_DIR"; then
+    echo "❌ Downloaded tarball from $TARBALL_URL is not a valid agy-bus project archive." >&2
+    exit 1
+  fi
+
+  mkdir -p -- "$target_dir"
+  while IFS= read -r -d '' entry; do
+    name="$(basename -- "$entry")"
+    name_lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+    case "$name_lower" in
+      .agy_bus|.venv|.git)
+        continue
+        ;;
+    esac
+    dest="$target_dir/$name"
+    if [[ -L "$dest" || ( -e "$dest" && ! -d "$dest" ) ]]; then
+      rm -f -- "$dest"
+    fi
+    cp -R -- "$entry" "$target_dir/"
+  done < <(find "$_TARBALL_STAGE_DIR" -mindepth 1 -maxdepth 1 -print0)
+
+  cleanup_tarball_stage
+  trap - EXIT
 }
 
 copy_to_clipboard() {
@@ -186,21 +270,24 @@ if [[ "$UNINSTALL_SERVICE" -eq 1 ]]; then
   exit 0
 fi
 
-UV_BIN="$(bootstrap_uv)"
+if [[ "$INSTALL_DIR" == *$'\n'* ]]; then
+  echo "❌ --dir path must not contain newlines." >&2
+  exit 1
+fi
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 SCRIPT_DIR=""
 if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
-  SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+  SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd)"
 fi
 
 NEED_FETCH=0
 if [[ -n "$INSTALL_DIR" ]]; then
   PROJECT_DIR="$(resolve_abs_path "$INSTALL_DIR")"
-  if [[ -z "$SCRIPT_DIR" || ! -f "$SCRIPT_DIR/pyproject.toml" || "$PROJECT_DIR" != "$SCRIPT_DIR" ]]; then
+  if [[ -z "$SCRIPT_DIR" ]] || ! is_agy_bus_project_dir "$SCRIPT_DIR" || [[ "$PROJECT_DIR" != "$SCRIPT_DIR" ]]; then
     NEED_FETCH=1
   fi
-elif [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/pyproject.toml" ]]; then
+elif [[ -n "$SCRIPT_DIR" ]] && is_agy_bus_project_dir "$SCRIPT_DIR"; then
   PROJECT_DIR="$SCRIPT_DIR"
 else
   PROJECT_DIR="$(resolve_abs_path "$HOME/.agy-bus")"
@@ -208,17 +295,78 @@ else
 fi
 
 if [[ "$NEED_FETCH" -eq 1 ]]; then
+  if [[ -e "$PROJECT_DIR" || -L "$PROJECT_DIR" ]]; then
+    if [[ ! -d "$PROJECT_DIR" ]]; then
+      echo "❌ Refusing to install into non-directory path: $PROJECT_DIR" >&2
+      exit 1
+    fi
+    if ! first_entry="$(find -H "$PROJECT_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"; then
+      echo "❌ Failed to inspect target directory (permission denied or unreadable): $PROJECT_DIR" >&2
+      exit 1
+    fi
+    if [[ -n "$first_entry" ]] && ! is_agy_bus_project_dir "$PROJECT_DIR"; then
+      echo "❌ Refusing to overwrite unrecognized non-empty directory: $PROJECT_DIR" >&2
+      echo "   Expected an empty directory or an existing agy-bus checkout (pyproject.toml with name = \"agy-bus\" and src/agy_bus/__init__.py)." >&2
+      exit 1
+    fi
+  fi
+fi
+
+UV_BIN="$(bootstrap_uv)"
+
+if [[ "$NEED_FETCH" -eq 1 ]]; then
   echo "==> [1/3] Fetching agy-bus source into $PROJECT_DIR..."
-  GIT_BIN="$(find_bin git || true)"
-  if [[ -d "$PROJECT_DIR/.git" && -n "$GIT_BIN" ]]; then
+  if [[ -n "${AGY_BUS_GIT_BIN+x}" ]]; then
+    GIT_BIN="$AGY_BUS_GIT_BIN"
+  else
+    GIT_BIN="$(find_bin git || true)"
+  fi
+  if is_agy_bus_project_dir "$PROJECT_DIR" && [[ -e "$PROJECT_DIR/.git" ]] && [[ -n "$GIT_BIN" ]]; then
+    git_toplevel="$("$GIT_BIN" -C "$PROJECT_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -z "$git_toplevel" || ! -d "$git_toplevel" ]]; then
+      echo "❌ Invalid git repository at $PROJECT_DIR; refusing to run git pull." >&2
+      exit 1
+    fi
+    proj_real="$(cd -- "$PROJECT_DIR" && pwd -P)"
+    toplevel_real="$(cd -- "$git_toplevel" && pwd -P)"
+    if [[ ! "$proj_real" -ef "$toplevel_real" ]]; then
+      echo "❌ Refusing to pull mismatched git repository root ($toplevel_real != $proj_real)." >&2
+      exit 1
+    fi
+    branch_ref="$("$GIT_BIN" -C "$PROJECT_DIR" symbolic-ref --quiet HEAD 2>/dev/null || true)"
+    if [[ -z "$branch_ref" || "$branch_ref" != refs/heads/* ]]; then
+      echo "❌ $PROJECT_DIR is in detached HEAD state. Switch to a branch before updating." >&2
+      exit 1
+    fi
+    branch_name="${branch_ref#refs/heads/}"
+    remote_name="$("$GIT_BIN" -C "$PROJECT_DIR" config --get "branch.${branch_name}.remote" 2>/dev/null || true)"
+    if [[ -z "$remote_name" ]]; then
+      if "$GIT_BIN" -C "$PROJECT_DIR" remote get-url origin >/dev/null 2>&1; then
+        remote_name="origin"
+      fi
+    fi
+    if [[ -z "$remote_name" ]]; then
+      echo "❌ No valid pull remote configured for branch '$branch_name' in $PROJECT_DIR (and no 'origin' remote found)." >&2
+      exit 1
+    fi
+    remote_urls="$("$GIT_BIN" -C "$PROJECT_DIR" remote get-url --all -- "$remote_name" 2>/dev/null || true)"
+    if [[ -z "$remote_urls" ]]; then
+      echo "❌ Remote '$remote_name' has no fetch URLs configured in $PROJECT_DIR." >&2
+      exit 1
+    fi
+    while IFS= read -r fetch_url; do
+      if [[ -z "$fetch_url" ]] || ! is_expected_repo_url "$fetch_url"; then
+        echo "❌ Refusing to pull unexpected fetch URL '$fetch_url' for remote '$remote_name' in $PROJECT_DIR (expected agy-bus or $REPO_URL)." >&2
+        exit 1
+      fi
+    done <<< "$remote_urls"
     "$GIT_BIN" -C "$PROJECT_DIR" pull --ff-only
-  elif [[ -f "$PROJECT_DIR/pyproject.toml" ]]; then
-    download_to_stdout "$TARBALL_URL" | tar -xz -C "$PROJECT_DIR" --strip-components=1
+  elif is_agy_bus_project_dir "$PROJECT_DIR"; then
+    install_from_tarball "$PROJECT_DIR"
   elif [[ -n "$GIT_BIN" ]]; then
     "$GIT_BIN" clone --depth 1 "$REPO_URL" "$PROJECT_DIR"
   else
-    mkdir -p "$PROJECT_DIR"
-    download_to_stdout "$TARBALL_URL" | tar -xz -C "$PROJECT_DIR" --strip-components=1
+    install_from_tarball "$PROJECT_DIR"
   fi
   STEP_SYNC="2/3"
   STEP_TEST="3/3"

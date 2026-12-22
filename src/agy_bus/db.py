@@ -105,10 +105,10 @@ def _ensure_private_file(path: Path) -> None:
 def get_bus_dir(bus_dir: str | Path | None = None) -> Path:
     """Resolve the agy-bus data directory from argument or AGY_BUS_DIR env var."""
     if bus_dir is not None:
-        return Path(os.path.expanduser(str(bus_dir))).resolve()
+        return Path(os.path.realpath(os.path.expanduser(str(bus_dir))))
     env_dir = os.environ.get("AGY_BUS_DIR")
     if env_dir and env_dir.strip():
-        return Path(os.path.expanduser(env_dir.strip())).resolve()
+        return Path(os.path.realpath(os.path.expanduser(env_dir.strip())))
     return DEFAULT_BUS_DIR
 
 

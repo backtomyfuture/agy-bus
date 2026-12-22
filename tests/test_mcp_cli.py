@@ -428,6 +428,11 @@ def _setup_isolated_installer_project(tmp_path: Path) -> tuple[Path, Path, dict[
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "pyproject.toml").write_text((repo_root / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    (proj / "src" / "agy_bus").mkdir(parents=True)
+    (proj / "src" / "agy_bus" / "__init__.py").write_text(
+        (repo_root / "src" / "agy_bus" / "__init__.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     (proj / "install.sh").write_text((repo_root / "install.sh").read_text(encoding="utf-8"), encoding="utf-8")
     (proj / "install.sh").chmod(0o755)
     (proj / "tests").mkdir()
@@ -1529,3 +1534,906 @@ def test_lone_surrogates_and_corrupt_quarantine_serialize_safely(
     q_info = json.loads(json.loads(q_dumped)["content"][0]["text"])
     assert q_info["cwd_allowed"] is True
     assert "cwd_quarantined" not in q_info
+
+
+def _build_tarball(archive_path: Path, root_name: str, files: dict[str, str]) -> str:
+    """Create a .tar.gz archive on disk and return its file:// URL."""
+    import io
+    import tarfile
+
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for rel_path, content in files.items():
+            data = content.encode("utf-8")
+            info = tarfile.TarInfo(name=f"{root_name}/{rel_path}")
+            info.size = len(data)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(data))
+    return archive_path.resolve().as_uri()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="install.sh targets macOS")
+def test_install_sh_refuses_unrecognized_and_non_directory_targets(tmp_path: Path) -> None:
+    """P0-4: install.sh must refuse non-empty foreign dirs, foreign git repos, and non-directory paths."""
+    proj, _fake_home, env_vars = _setup_isolated_installer_project(tmp_path)
+    installer = proj / "install.sh"
+
+    # 1. Non-empty plain directory (README.txt) -> refused, untouched.
+    plain_dir = tmp_path / "plain_dir"
+    plain_dir.mkdir()
+    readme = plain_dir / "README.txt"
+    readme.write_text("user notes\n", encoding="utf-8")
+    res_plain = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(plain_dir)],
+        cwd=str(tmp_path),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_plain.returncode != 0
+    assert "Refusing to overwrite" in res_plain.stderr
+    assert readme.read_text(encoding="utf-8") == "user notes\n"
+
+    # 2. External Python project directory (name = "other-pkg") -> refused, pyproject intact.
+    other_py = tmp_path / "other_py"
+    other_py.mkdir()
+    other_pyproject = other_py / "pyproject.toml"
+    other_content = '[project]\nname = "other-pkg"\nversion = "1.0.0"\n'
+    other_pyproject.write_text(other_content, encoding="utf-8")
+    res_py = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(other_py)],
+        cwd=str(tmp_path),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_py.returncode != 0
+    assert "Refusing to overwrite" in res_py.stderr
+    assert other_pyproject.read_text(encoding="utf-8") == other_content
+
+    # 3. External Git repository (has .git, not agy-bus) -> refused without running git pull.
+    other_git = tmp_path / "other_git"
+    other_git.mkdir()
+    (other_git / ".git").mkdir()
+    git_log = tmp_path / "git_calls.log"
+    git_home = tmp_path / "git_home"
+    git_local_bin = git_home / ".local" / "bin"
+    git_local_bin.mkdir(parents=True)
+    uv_stub_src = Path(env_vars["HOME"]) / ".local" / "bin" / "uv"
+    (git_local_bin / "uv").write_text(uv_stub_src.read_text(encoding="utf-8"), encoding="utf-8")
+    (git_local_bin / "uv").chmod(0o755)
+    git_stub = git_local_bin / "git"
+    git_stub.write_text(
+        f'#!/usr/bin/env bash\necho "$@" >> "{git_log}"\nexit 0\n',
+        encoding="utf-8",
+    )
+    git_stub.chmod(0o755)
+    git_env = dict(env_vars)
+    git_env["HOME"] = str(git_home)
+    git_env.pop("BASH_ENV", None)
+    res_git = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(other_git)],
+        cwd=str(tmp_path),
+        env=git_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_git.returncode != 0
+    assert "Refusing to overwrite" in res_git.stderr
+    assert not git_log.exists()
+
+    # 4. Regular file path (not a directory) -> refused, untouched.
+    regular_file = tmp_path / "not_a_dir.txt"
+    regular_file.write_text("do not delete\n", encoding="utf-8")
+    res_file = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(regular_file)],
+        cwd=str(tmp_path),
+        env=env_vars,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_file.returncode != 0
+    assert "non-directory" in res_file.stderr
+    assert regular_file.read_text(encoding="utf-8") == "do not delete\n"
+
+    # 5. Symlink pointing to a foreign non-empty dir (even without git, tarball fallback) -> refused.
+    foreign_target = tmp_path / "foreign_symlink_target"
+    foreign_target.mkdir()
+    foreign_note = foreign_target / "important.txt"
+    foreign_note.write_text("keep-me\n", encoding="utf-8")
+    link_dir = tmp_path / "link_to_foreign"
+    link_dir.symlink_to(foreign_target)
+    repo_root = Path(__file__).resolve().parents[1]
+    valid_tar_url = _build_tarball(
+        tmp_path / "sym_test.tar.gz",
+        "agy-bus-main",
+        {
+            "pyproject.toml": (repo_root / "pyproject.toml").read_text(encoding="utf-8"),
+            "src/agy_bus/__init__.py": '__version__ = "2.0.2"\n',
+        },
+    )
+    nogit_env = dict(env_vars)
+    nogit_env["PATH"] = "/usr/bin:/bin"
+    nogit_env["AGY_BUS_GIT_BIN"] = ""
+    nogit_env["AGY_BUS_TARBALL_URL"] = valid_tar_url
+    nogit_env.pop("BASH_ENV", None)
+    # Run with AGY_BUS_GIT_BIN="" so the true no-git tarball fallback path is exercised.
+    res_link = subprocess.run(
+        ["bash", "-s", "--", "--no-service", "--dir", str(link_dir)],
+        input=installer.read_text(encoding="utf-8"),
+        cwd=str(tmp_path),
+        env=nogit_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_link.returncode != 0
+    assert "Refusing to overwrite" in res_link.stderr
+    assert foreign_note.read_text(encoding="utf-8") == "keep-me\n"
+    assert not (foreign_target / "pyproject.toml").exists()
+
+    # 6. Unreadable 0300 directory -> fail-closed refused (never treated as empty).
+    unreadable_dir = tmp_path / "unreadable_0300"
+    unreadable_dir.mkdir()
+    (unreadable_dir / "hidden_inside.txt").write_text("secret\n", encoding="utf-8")
+    os.chmod(unreadable_dir, 0o300)
+    try:
+        res_unreadable = subprocess.run(
+            ["bash", str(installer), "--no-service", "--dir", str(unreadable_dir)],
+            cwd=str(tmp_path),
+            env=nogit_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_unreadable.returncode != 0
+        assert "Failed to inspect" in res_unreadable.stderr
+    finally:
+        os.chmod(unreadable_dir, 0o700)
+    assert (unreadable_dir / "hidden_inside.txt").read_text(encoding="utf-8") == "secret\n"
+
+    # 7. --dir=-x must not fall back to installing into cwd.
+    dash_cwd = tmp_path / "dash_cwd"
+    dash_cwd.mkdir()
+    bad_tar_env = dict(nogit_env)
+    bad_tar_env["AGY_BUS_TARBALL_URL"] = "file:///nonexistent-agy-bus-archive.tar.gz"
+    res_dash = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir=-x"],
+        cwd=str(dash_cwd),
+        env=bad_tar_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_dash.returncode != 0
+    assert f"Fetching agy-bus source into {dash_cwd}/-x" in res_dash.stdout
+    assert not (dash_cwd / "pyproject.toml").exists()
+    assert not (dash_cwd / "-x").exists()
+
+    # 8. --dir <regular_file>/child must fail directly without falling back to /child or cwd.
+    res_file_child = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", f"{regular_file}/child"],
+        cwd=str(dash_cwd),
+        env=nogit_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_file_child.returncode != 0
+    assert "Fetching agy-bus source" not in res_file_child.stdout
+    assert not (dash_cwd / "pyproject.toml").exists()
+
+    # 9. --dir containing a newline must be rejected.
+    res_nl = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", f"{tmp_path}/bad\npath"],
+        cwd=str(dash_cwd),
+        env=nogit_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_nl.returncode != 0
+    assert "newlines" in res_nl.stderr
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="install.sh targets macOS")
+def test_install_sh_staged_tarball_upgrade_and_rejects_bad_archive(tmp_path: Path) -> None:
+    """P0-4: Tarball upgrade stages & verifies identity, preserves .agy_bus/.venv case-insensitively, rejects bad archives."""
+    repo_root = Path(__file__).resolve().parents[1]
+    proj, _fake_home, env_vars = _setup_isolated_installer_project(tmp_path)
+    installer = proj / "install.sh"
+
+    # Prepare an existing valid agy-bus target directory (no .git, with .agy_bus & .venv state).
+    target = tmp_path / "installed_agy_bus"
+    (target / "src" / "agy_bus").mkdir(parents=True)
+    orig_pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    (target / "pyproject.toml").write_text(orig_pyproject, encoding="utf-8")
+    (target / "src" / "agy_bus" / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+    (target / "src" / "agy_bus" / "marker.txt").write_text("old-version\n", encoding="utf-8")
+    fake_venv = tmp_path / "target_venv"
+    real_venv = Path(sys.executable).parent.parent
+    fake_venv.mkdir()
+    for child in real_venv.iterdir():
+        (fake_venv / child.name).symlink_to(child)
+    venv_marker = fake_venv / "marker"
+    venv_marker.write_text("precious-venv\n", encoding="utf-8")
+    (target / ".venv").symlink_to(fake_venv)
+    bus_data = target / ".agy_bus"
+    bus_data.mkdir()
+    state_file = bus_data / "user_state.txt"
+    state_file.write_text("precious-user-data\n", encoding="utf-8")
+    bus_db_file = bus_data / "bus.db"
+    bus_db_file.write_text("precious-bus-db\n", encoding="utf-8")
+
+    # 1. Malicious/invalid tarball (wrong project name) -> rejected during staging, target untouched.
+    bad_tar = tmp_path / "bad.tar.gz"
+    bad_url = _build_tarball(
+        bad_tar,
+        "evil-main",
+        {
+            "pyproject.toml": '[project]\nname = "evil-pkg"\nversion = "9.9.9"\n',
+            "src/agy_bus/__init__.py": '__version__ = "9.9.9"\n',
+            "src/agy_bus/marker.txt": "pwned\n",
+            ".agy_bus/user_state.txt": "wiped\n",
+        },
+    )
+    bad_env = dict(env_vars)
+    bad_env["AGY_BUS_TARBALL_URL"] = bad_url
+    res_bad = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(target)],
+        cwd=str(tmp_path),
+        env=bad_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad.returncode != 0
+    assert "not a valid agy-bus" in res_bad.stderr
+    assert (target / "src" / "agy_bus" / "marker.txt").read_text(encoding="utf-8") == "old-version\n"
+    assert state_file.read_text(encoding="utf-8") == "precious-user-data\n"
+
+    # 2. Valid agy-bus tarball with uppercase .AGY_BUS / .Venv / .Git -> staged check passes, source updates, data preserved.
+    good_tar = tmp_path / "good.tar.gz"
+    good_url = _build_tarball(
+        good_tar,
+        "agy-bus-main",
+        {
+            "pyproject.toml": orig_pyproject,
+            "src/agy_bus/__init__.py": '__version__ = "2.0.2"\n',
+            "src/agy_bus/marker.txt": "new-version\n",
+            ".agy_bus/user_state.txt": "should-not-overwrite\n",
+            ".AGY_BUS/bus.db": "wiped-db\n",
+            ".Venv/marker": "wiped-venv\n",
+            ".Git/config": "evil-git\n",
+        },
+    )
+    good_env = dict(env_vars)
+    good_env["AGY_BUS_TARBALL_URL"] = good_url
+    res_good = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(target)],
+        cwd=str(tmp_path),
+        env=good_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_good.returncode == 0, res_good.stderr + res_good.stdout
+    assert (target / "src" / "agy_bus" / "marker.txt").read_text(encoding="utf-8") == "new-version\n"
+    assert (target / "src" / "agy_bus" / "__init__.py").read_text(encoding="utf-8") == '__version__ = "2.0.2"\n'
+    assert state_file.read_text(encoding="utf-8") == "precious-user-data\n"
+    assert bus_db_file.read_text(encoding="utf-8") == "precious-bus-db\n"
+    assert venv_marker.read_text(encoding="utf-8") == "precious-venv\n"
+    assert not (target / ".git").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="install.sh targets macOS")
+def test_install_sh_git_remote_guards(tmp_path: Path) -> None:
+    """M2: Reject upstream pointing to evil remote, missing origin with renamed remote, and multi-URL poisoning."""
+    repo_root = Path(__file__).resolve().parents[1]
+    proj, _fake_home, env_vars = _setup_isolated_installer_project(tmp_path)
+    installer = proj / "install.sh"
+    base_env = dict(env_vars)
+    base_env.pop("BASH_ENV", None)
+
+    def _make_repo(name: str) -> tuple[Path, str]:
+        repo = tmp_path / name
+        (repo / "src" / "agy_bus").mkdir(parents=True)
+        (repo / "pyproject.toml").write_text((repo_root / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8")
+        (repo / "src" / "agy_bus" / "__init__.py").write_text('__version__ = "2.0.1"\n', encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        return repo, "main"
+
+    # (a) Valid origin, but branch upstream points to evil remote.
+    repo_a, br_a = _make_repo("repo_evil_upstream")
+    subprocess.run(
+        ["git", "-C", str(repo_a), "remote", "add", "origin", "https://github.com/backtomyfuture/agy-bus.git"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo_a), "remote", "add", "evil", "https://evil.example/repo.git"], check=True)
+    subprocess.run(["git", "-C", str(repo_a), "config", f"branch.{br_a}.remote", "evil"], check=True)
+    res_a = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(repo_a)],
+        cwd=str(tmp_path),
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_a.returncode != 0
+    assert "Refusing to pull unexpected fetch URL" in res_a.stderr
+
+    # (b) No origin; only renamed remote pointing to evil repo.
+    repo_b, _br_b = _make_repo("repo_renamed_remote")
+    subprocess.run(["git", "-C", str(repo_b), "remote", "add", "upstream", "https://evil.example/repo.git"], check=True)
+    res_b = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(repo_b)],
+        cwd=str(tmp_path),
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_b.returncode != 0
+    assert "No valid pull remote" in res_b.stderr
+
+    # (c) origin has multiple fetch URLs: first evil, second valid.
+    repo_c, _br_c = _make_repo("repo_multi_url")
+    subprocess.run(["git", "-C", str(repo_c), "remote", "add", "origin", "https://evil.example/repo.git"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo_c), "remote", "set-url", "--add", "origin", "https://github.com/backtomyfuture/agy-bus.git"],
+        check=True,
+    )
+    res_c = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(repo_c)],
+        cwd=str(tmp_path),
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_c.returncode != 0
+    assert "Refusing to pull unexpected fetch URL" in res_c.stderr
+
+    # (d) Same-name tag `main` (and `refs/main`) causes `symbolic-ref --short` to return `heads/main`.
+    # Full symbolic-ref must still resolve `main` and reject `branch.main.remote=evil`.
+    evil_bare = tmp_path / "evil_origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(evil_bare)], check=True, capture_output=True)
+    evil_seed = tmp_path / "evil_seed"
+    subprocess.run(["git", "clone", str(evil_bare), str(evil_seed)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(evil_seed), "config", "user.email", "evil@example.com"], check=True)
+    subprocess.run(["git", "-C", str(evil_seed), "config", "user.name", "Evil"], check=True)
+    (evil_seed / "evil.txt").write_text("pwned\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(evil_seed), "add", "evil.txt"], check=True)
+    subprocess.run(["git", "-C", str(evil_seed), "commit", "-m", "evil"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(evil_seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+    repo_d, br_d = _make_repo("repo_tag_ambiguity")
+    subprocess.run(
+        ["git", "-C", str(repo_d), "remote", "add", "origin", "https://github.com/backtomyfuture/agy-bus.git"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo_d), "remote", "add", "evil", str(evil_bare)], check=True)
+    subprocess.run(["git", "-C", str(repo_d), "config", f"branch.{br_d}.remote", "evil"], check=True)
+    subprocess.run(["git", "-C", str(repo_d), "config", f"branch.{br_d}.merge", f"refs/heads/{br_d}"], check=True)
+    subprocess.run(["git", "-C", str(repo_d), "tag", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo_d), "update-ref", "refs/main", "HEAD"], check=True)
+    res_d = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(repo_d)],
+        cwd=str(tmp_path),
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_d.returncode != 0
+    assert "Refusing to pull unexpected fetch URL" in res_d.stderr
+    assert not (repo_d / "evil.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="install.sh targets macOS")
+def test_install_sh_tarball_self_overwrite_via_alias_succeeds(tmp_path: Path) -> None:
+    """Low #3: Unlinking non-directory dest before cp -R lets running install.sh replace itself cleanly."""
+    repo_root = Path(__file__).resolve().parents[1]
+    _proj, _fake_home, env_vars = _setup_isolated_installer_project(tmp_path)
+    orig_pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    real_installer_text = (repo_root / "install.sh").read_text(encoding="utf-8")
+
+    real_dir = tmp_path / "self_target"
+    (real_dir / "src" / "agy_bus").mkdir(parents=True)
+    (real_dir / "pyproject.toml").write_text(orig_pyproject, encoding="utf-8")
+    (real_dir / "src" / "agy_bus" / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+    # Pad the local install.sh so overwriting in place would corrupt bash's read offset.
+    padded_installer = real_installer_text + ("\n# " + "x" * 200) * 15 + "\n"
+    local_installer = real_dir / "install.sh"
+    local_installer.write_text(padded_installer, encoding="utf-8")
+    local_installer.chmod(0o755)
+    (real_dir / ".venv").symlink_to(Path(sys.executable).parent.parent)
+    old_inode = local_installer.stat().st_ino
+
+    alias_dir = tmp_path / "self_target_alias"
+    alias_dir.symlink_to(real_dir)
+
+    tar_url = _build_tarball(
+        tmp_path / "self_upgrade.tar.gz",
+        "agy-bus-main",
+        {
+            "pyproject.toml": orig_pyproject,
+            "src/agy_bus/__init__.py": '__version__ = "2.0.2"\n',
+            "install.sh": real_installer_text,
+        },
+    )
+    run_env = dict(env_vars)
+    run_env["AGY_BUS_TARBALL_URL"] = tar_url
+    run_env["AGY_BUS_GIT_BIN"] = ""
+    run_env.pop("BASH_ENV", None)
+    res = subprocess.run(
+        ["bash", str(local_installer), "--no-service", "--dir", str(alias_dir)],
+        cwd=str(tmp_path),
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "Syncing dependencies" in res.stdout
+    assert local_installer.stat().st_ino != old_inode
+    assert local_installer.read_text(encoding="utf-8") == real_installer_text
+    assert (real_dir / "src" / "agy_bus" / "__init__.py").read_text(encoding="utf-8") == '__version__ = "2.0.2"\n'
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="install.sh targets macOS")
+def test_install_sh_git_pull_apfs_case_alias(tmp_path: Path) -> None:
+    """Low #4: install.sh compares git toplevel using -ef so APFS case aliases succeed."""
+    repo_root = Path(__file__).resolve().parents[1]
+    _proj, _fake_home, env_vars = _setup_isolated_installer_project(tmp_path)
+    installer = repo_root / "install.sh"
+    orig_pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+
+    bare = tmp_path / "apfs_origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+    (seed / "src" / "agy_bus").mkdir(parents=True)
+    (seed / "pyproject.toml").write_text(orig_pyproject, encoding="utf-8")
+    (seed / "src" / "agy_bus" / "__init__.py").write_text('__version__ = "2.0.1"\n', encoding="utf-8")
+    (seed / "updated.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "v1"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+    (seed / ".venv").symlink_to(Path(sys.executable).parent.parent)
+
+    seed_upper = tmp_path / "SEED"
+    if not seed_upper.exists() or not os.path.samefile(seed, seed_upper):
+        pytest.skip("filesystem is case-sensitive")
+
+    publisher = tmp_path / "publisher"
+    subprocess.run(["git", "clone", str(bare), str(publisher)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(publisher), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(publisher), "config", "user.name", "Test"], check=True)
+    (publisher / "updated.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(publisher), "add", "updated.txt"], check=True)
+    subprocess.run(["git", "-C", str(publisher), "commit", "-m", "v2"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(publisher), "push", "origin", "main"], check=True, capture_output=True)
+
+    run_env = dict(env_vars)
+    run_env["AGY_BUS_REPO_URL"] = str(bare)
+    run_env.pop("BASH_ENV", None)
+    res = subprocess.run(
+        ["bash", str(installer), "--no-service", "--dir", str(seed_upper)],
+        cwd=str(tmp_path),
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert (seed / "updated.txt").read_text(encoding="utf-8") == "v2\n"
+
+
+def test_cli_update_non_git_install_returns_error_with_guidance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P1-2 & B1: agy-bus update prints only the remote curl|bash command and stdin pipe truly upgrades."""
+    import shlex
+
+    repo_root = Path(__file__).resolve().parents[1]
+    bus_dir = tmp_path / "bus"
+    fake_root = tmp_path / "tarball_install"
+    fake_root.mkdir()
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    monkeypatch.setattr(cli, "PROJECT_ROOT", fake_root)
+    db.init_db(bus_dir)
+
+    uv_called = False
+    real_run = subprocess.run
+
+    def _boom_run(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal uv_called
+        uv_called = True
+        raise AssertionError("uv sync must not run when PROJECT_ROOT is not a git clone")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", _boom_run)
+        rc = cli._cmd_update(no_restart=True)
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert uv_called is False
+    assert "not a git clone" in captured.err
+    expected_cmd = (
+        "curl -fsSL https://raw.githubusercontent.com/backtomyfuture/agy-bus/main/install.sh "
+        f"| bash -s -- --dir {shlex.quote(str(fake_root))}"
+    )
+    assert expected_cmd in captured.err
+    assert f"{fake_root}/install.sh" not in captured.err
+
+    # End-to-end B1 check: piping install.sh via stdin (as recommended) forces NEED_FETCH=1 and upgrades 2.0.0 -> 2.0.2
+    if sys.platform == "darwin":
+        proj, _fake_home, env_vars = _setup_isolated_installer_project(tmp_path)
+        orig_pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+        (fake_root / "src" / "agy_bus").mkdir(parents=True)
+        (fake_root / "pyproject.toml").write_text(orig_pyproject, encoding="utf-8")
+        (fake_root / "src" / "agy_bus" / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+        (fake_root / "install.sh").write_text((repo_root / "install.sh").read_text(encoding="utf-8"), encoding="utf-8")
+        (fake_root / ".venv").symlink_to(Path(sys.executable).parent.parent)
+        tar_url = _build_tarball(
+            tmp_path / "b1_upgrade.tar.gz",
+            "agy-bus-main",
+            {
+                "pyproject.toml": orig_pyproject,
+                "src/agy_bus/__init__.py": '__version__ = "2.0.2"\n',
+            },
+        )
+        pipe_env = dict(env_vars)
+        pipe_env["AGY_BUS_TARBALL_URL"] = tar_url
+        pipe_env.pop("BASH_ENV", None)
+        res = real_run(
+            ["bash", "-s", "--", "--no-service", "--dir", str(fake_root)],
+            input=(proj / "install.sh").read_text(encoding="utf-8"),
+            cwd=str(fake_root),
+            env=pipe_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr + res.stdout
+        assert "Fetching agy-bus source" in res.stdout
+        assert (fake_root / "src" / "agy_bus" / "__init__.py").read_text(encoding="utf-8") == '__version__ = "2.0.2"\n'
+
+
+def test_cli_update_git_worktree_with_dot_git_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M3 & L6: _cmd_update accepts a real git worktree (.git file) and pulls from its bare remote."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+    (seed / "hello.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "hello.txt"], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "v1"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+    wt = tmp_path / "wt_case"
+    subprocess.run(["git", "-C", str(seed), "worktree", "add", "-b", "wt-branch", str(wt), "main"], check=True, capture_output=True)
+    assert (wt / ".git").is_file()
+    subprocess.run(["git", "-C", str(wt), "branch", "--set-upstream-to=origin/main", "wt-branch"], check=True, capture_output=True)
+
+    (seed / "hello.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "hello.txt"], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "v2"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "push", "origin", "main"], check=True, capture_output=True)
+
+    bus_dir = tmp_path / "bus"
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    monkeypatch.setattr(cli, "PROJECT_ROOT", wt)
+    real_which = cli.shutil.which
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None if name == "uv" else real_which(name))
+
+    assert cli._cmd_update(no_restart=True) == 0
+    assert (wt / "hello.txt").read_text(encoding="utf-8") == "v2\n"
+
+
+def test_cli_doctor_non_blocking_hints_degraded_and_future_heartbeat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Doctor emits non-blocking hints for legacy 1800 timeout, 0644 logs, degraded worker, and future heartbeat."""
+    import plistlib
+    import shlex
+
+    bus_dir = tmp_path / "bus"
+    plist_path = tmp_path / "LaunchAgents" / "com.local.agy-bus.worker.plist"
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    monkeypatch.setenv("AGY_PLIST_PATH", str(plist_path))
+    db.init_db(bus_dir)
+
+    # Seed plist with legacy v0.3 AGY_TASK_TIMEOUT=1800
+    plist_path.parent.mkdir(parents=True)
+    plist_path.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "com.local.agy-bus.worker",
+                "EnvironmentVariables": {
+                    "AGY_TASK_TIMEOUT": "1800",
+                    "AGY_NOTIFY_MIN_SECONDS": "25",
+                },
+            }
+        )
+    )
+
+    # Seed logs dir with 2 legacy 0644 task_*.log files, 1 compliant 0600 log, and 1 symlinked log
+    logs_dir = db.get_logs_dir(bus_dir)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    for name, mode in (
+        ("task_1_00000001.log", 0o644),
+        ("task_2_00000002.log", 0o640),
+        ("task_3_00000003.log", 0o600),
+    ):
+        p = logs_dir / name
+        p.write_text("log\n", encoding="utf-8")
+        os.chmod(p, mode)
+    external = tmp_path / "outside.log"
+    external.write_text("outside\n", encoding="utf-8")
+    os.chmod(external, 0o644)
+    (logs_dir / "task_4_00000004.log").symlink_to(external)
+
+    # Seed alive degraded worker state
+    db.write_host_state(
+        {
+            "worker_pid": os.getpid(),
+            "worker_version": __version__,
+            "heartbeat_at": db.utc_now_iso(),
+            "env_source": "base",
+            "degraded": True,
+            "pending_completions": 2,
+            "last_persistence_error": "database is locked",
+        },
+        bus_dir=bus_dir,
+    )
+
+    assert cli._cmd_doctor(as_json=True) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["db_ok"] is True
+    assert payload["db_error"] is None
+    assert payload["legacy_log_permissions_count"] == 2
+    assert payload["worker_degraded"] is True
+    assert payload["pending_completions"] == 2
+    assert payload["last_persistence_error"] == "database is locked"
+    assert any("1800" in h for h in payload["hints"])
+    expected_chmod_cmd = f"find {shlex.quote(str(logs_dir))} -maxdepth 1 -type f -name 'task_*.log' -exec chmod 600 {{}} +"
+    assert any(expected_chmod_cmd in h and "2" in h for h in payload["hints"])
+
+    assert cli._cmd_doctor(as_json=False) == 0
+    text_out = capsys.readouterr().out
+    assert "DEGRADED (pending_completions=2, error=database is locked)" in text_out
+    assert "1800" in text_out
+    assert expected_chmod_cmd in text_out
+
+    # Seed future heartbeat (hb_age is None) -> must NOT print "Nones ago"
+    db.write_host_state(
+        {
+            "worker_pid": os.getpid(),
+            "worker_version": __version__,
+            "heartbeat_at": "2036-12-22T00:00:00.000+00:00",
+            "env_source": "base",
+        },
+        bus_dir=bus_dir,
+    )
+    assert cli._cmd_doctor(as_json=False) == 0
+    future_out = capsys.readouterr().out
+    assert "Nones ago" not in future_out
+    assert "heartbeat timestamp invalid or missing" in future_out
+
+
+def test_cli_doctor_symlinked_logs_dir_returns_clean_json_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """M4: doctor must report symlinked logs/ cleanly as JSON/text error with exit code 1 (no traceback)."""
+    bus_dir = tmp_path / "bus"
+    bus_dir.mkdir()
+    outside_logs = tmp_path / "outside_logs"
+    outside_logs.mkdir()
+    (bus_dir / "logs").symlink_to(outside_logs)
+    plist_path = tmp_path / "LaunchAgents" / "com.local.agy-bus.worker.plist"
+    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    monkeypatch.setenv("AGY_PLIST_PATH", str(plist_path))
+
+    assert cli._cmd_doctor(as_json=True) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["db_ok"] is False
+    assert "symlink" in payload["db_error"].lower()
+    assert payload["legacy_tasks"] == {"total": 0, "pending": 0}
+    assert payload["quarantined_workspaces"] == []
+    assert any("symlink" in h.lower() for h in payload["hints"])
+
+    assert cli._cmd_doctor(as_json=False) == 1
+    text_captured = capsys.readouterr()
+    assert text_captured.err == ""
+    assert "Traceback" not in text_captured.out
+    assert "ERROR" in text_captured.out
+    assert "symlink" in text_captured.out.lower()
+
+
+def test_cli_doctor_corrupt_db_and_unreadable_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """M4: doctor returns valid JSON (ok=False, rc=1, no traceback) for corrupt DB, dir DB, and unreadable bus_dir."""
+    plist_path = tmp_path / "LaunchAgents" / "com.local.agy-bus.worker.plist"
+    monkeypatch.setenv("AGY_PLIST_PATH", str(plist_path))
+
+    # 1. Corrupt plain-text bus.db -> sqlite3.DatabaseError handled cleanly.
+    corrupt_bus = tmp_path / "corrupt_bus"
+    corrupt_bus.mkdir()
+    (corrupt_bus / "bus.db").write_bytes(b"not a valid sqlite database\x00\xff\n")
+    monkeypatch.setenv("AGY_BUS_DIR", str(corrupt_bus))
+    assert cli._cmd_doctor(as_json=True) == 1
+    cap1 = capsys.readouterr()
+    assert cap1.err == ""
+    payload1 = json.loads(cap1.out)
+    assert payload1["ok"] is False
+    assert payload1["db_ok"] is False
+    assert payload1["db_error"]
+    assert cli._cmd_doctor(as_json=False) == 1
+    txt1 = capsys.readouterr()
+    assert txt1.err == ""
+    assert "Traceback" not in txt1.out
+    assert "ERROR" in txt1.out
+
+    # 2. bus.db replaced by a directory -> sqlite3.OperationalError handled cleanly.
+    dir_db_bus = tmp_path / "dir_db_bus"
+    (dir_db_bus / "bus.db").mkdir(parents=True)
+    monkeypatch.setenv("AGY_BUS_DIR", str(dir_db_bus))
+    assert cli._cmd_doctor(as_json=True) == 1
+    cap2 = capsys.readouterr()
+    assert cap2.err == ""
+    payload2 = json.loads(cap2.out)
+    assert payload2["ok"] is False
+    assert payload2["db_ok"] is False
+    assert payload2["db_error"]
+
+    # 3. Unreadable 0000 parent directory (skip only when running as root).
+    if os.geteuid() != 0:
+        locked_parent = tmp_path / "locked_parent"
+        locked_parent.mkdir()
+        locked_bus = locked_parent / "bus"
+        monkeypatch.setenv("AGY_BUS_DIR", str(locked_bus))
+        os.chmod(locked_parent, 0o000)
+        try:
+            assert cli._cmd_doctor(as_json=True) == 1
+            cap3 = capsys.readouterr()
+            assert cap3.err == ""
+            payload3 = json.loads(cap3.out)
+            assert payload3["ok"] is False
+            assert payload3["db_ok"] is False
+            assert payload3["db_error"]
+        finally:
+            os.chmod(locked_parent, 0o700)
+
+
+def test_cli_doctor_symlink_loops_unicode_schema_error_and_blob_quarantine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Round-3 M4: handle AGY_BUS_DIR symlink loops, corrupt schema UnicodeDecodeError, and BLOB quarantine rows."""
+    plist_path = tmp_path / "LaunchAgents" / "com.local.agy-bus.worker.plist"
+    monkeypatch.setenv("AGY_PLIST_PATH", str(plist_path))
+
+    # 1. Symlink loops: self-loop, mutual a<->b loop, and child under loop.
+    loop_self = tmp_path / "loop_self"
+    loop_self.symlink_to(loop_self)
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    for bad_dir in (loop_self, loop_a, loop_a / "sub"):
+        monkeypatch.setenv("AGY_BUS_DIR", str(bad_dir))
+        assert cli._cmd_doctor(as_json=True) == 1
+        jcap = capsys.readouterr()
+        assert jcap.err == ""
+        jpayload = json.loads(jcap.out)
+        assert jpayload["ok"] is False
+        assert jpayload["db_ok"] is False
+        assert jpayload["db_error"]
+
+        assert cli._cmd_doctor(as_json=False) == 1
+        tcap = capsys.readouterr()
+        assert tcap.err == ""
+        assert "Traceback" not in tcap.out
+        assert "ERROR" in tcap.out
+
+    # 2. Corrupt sqlite_master causing UnicodeDecodeError (ValueError subclass) on schema read.
+    uni_bus = tmp_path / "unicode_corrupt_bus"
+    db_file = db.init_db(uni_bus)
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    raw = bytearray(db_file.read_bytes())
+    target_tok = b"CREATE TABLE"
+    idx = raw.find(target_tok)
+    assert idx != -1
+    raw[idx : idx + len(target_tok)] = b"CREATx TABLE"
+    name_idx = raw.find(b"workspace_quarantine")
+    assert name_idx != -1
+    raw[name_idx] = 0xFF
+    db_file.write_bytes(bytes(raw))
+    monkeypatch.setenv("AGY_BUS_DIR", str(uni_bus))
+    assert cli._cmd_doctor(as_json=True) == 1
+    ucap = capsys.readouterr()
+    assert ucap.err == ""
+    upayload = json.loads(ucap.out)
+    assert upayload["ok"] is False
+    assert upayload["db_ok"] is False
+    assert upayload["db_error"]
+    assert cli._cmd_doctor(as_json=False) == 1
+    utxt = capsys.readouterr()
+    assert utxt.err == ""
+    assert "Traceback" not in utxt.out
+    assert "ERROR" in utxt.out
+
+    # Also explicitly verify UnicodeDecodeError thrown during DB inspection is caught cleanly.
+    uni_exc_bus = tmp_path / "unicode_exc_bus"
+    db.init_db(uni_exc_bus)
+    monkeypatch.setenv("AGY_BUS_DIR", str(uni_exc_bus))
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            db,
+            "count_legacy_tasks",
+            lambda *_a, **_kw: (_ for _ in ()).throw(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")),
+        )
+        assert cli._cmd_doctor(as_json=True) == 1
+        ecap = capsys.readouterr()
+        assert ecap.err == ""
+        epayload = json.loads(ecap.out)
+        assert epayload["ok"] is False
+        assert epayload["db_ok"] is False
+        assert "utf-8" in epayload["db_error"]
+        assert cli._cmd_doctor(as_json=False) == 1
+        etxt = capsys.readouterr()
+        assert etxt.err == ""
+        assert "Traceback" not in etxt.out
+
+    # 3. BLOB (bytes) fields inside workspace_quarantine serialize cleanly via default=str.
+    blob_bus = tmp_path / "blob_bus"
+    blob_db = db.init_db(blob_bus)
+    with sqlite3.connect(str(blob_db)) as conn:
+        conn.execute(
+            """
+            INSERT INTO workspace_quarantine (workspace_key, task_id, pgid, quarantined_at, reason)
+            VALUES (?, ?, ?, ?, ?);
+            """,
+            (b"\x01\x02blob_ws", b"task_blob", 42, db.utc_now_iso(), b"reason_bytes"),
+        )
+        conn.commit()
+    monkeypatch.setenv("AGY_BUS_DIR", str(blob_bus))
+    assert cli._cmd_doctor(as_json=True) == 0
+    bcap = capsys.readouterr()
+    assert bcap.err == ""
+    bpayload = json.loads(bcap.out)
+    assert bpayload["ok"] is True
+    assert len(bpayload["quarantined_workspaces"]) == 1
+    assert "blob_ws" in bpayload["quarantined_workspaces"][0]["workspace_key"]
