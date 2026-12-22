@@ -23,8 +23,10 @@ def _prepare_bus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_short_output_verbatim_and_unterminated_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bus_dir = _prepare_bus(tmp_path, monkeypatch)
-    task, _ = db.enqueue_command("printf 'hello 中文'", str(tmp_path), bus_dir=bus_dir)
+    task, _ = db.enqueue_command("printf 'hello 中文'", str(tmp_path), workspace_key=str(tmp_path), bus_dir=bus_dir)
     tid = task["task_id"]
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None and claimed["id"] == tid
     writer = output.BoundedLogWriter(tid, db.derive_log_path(tid, bus_dir), str(tmp_path), str(tmp_path), "printf")
     # Split multi-byte UTF-8 character across chunk boundaries
     payload = "hello 中文 world".encode("utf-8")
@@ -36,7 +38,10 @@ def test_short_output_verbatim_and_unterminated_line(tmp_path: Path, monkeypatch
     assert truncated is False
     assert evidence is None
     assert writer.output_lines == 1
-    db.complete_task(tid, "done", 0, summary, writer.output_lines, writer.log_bytes, truncated, evidence, bus_dir)
+    assert (
+        db.complete_task(tid, "done", 0, summary, writer.output_lines, writer.log_bytes, truncated, evidence, bus_dir)
+        == "committed"
+    )
 
     res = output.read_output(tid, start_line=0)
     assert res["view_mode"] == "range"
@@ -70,8 +75,10 @@ def test_long_failed_evidence_window_aligns_with_read_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bus_dir = _prepare_bus(tmp_path, monkeypatch)
-    task, _ = db.enqueue_command("pytest", str(tmp_path), bus_dir=bus_dir)
+    task, _ = db.enqueue_command("pytest", str(tmp_path), workspace_key=str(tmp_path), bus_dir=bus_dir)
     tid = task["task_id"]
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None and claimed["id"] == tid
     writer = output.BoundedLogWriter(tid, db.derive_log_path(tid, bus_dir), str(tmp_path), str(tmp_path), "pytest")
 
     for idx in range(1, 501):
@@ -95,7 +102,10 @@ def test_long_failed_evidence_window_aligns_with_read_output(
     first_win = evidence["windows"][0]
     assert first_win["anchor_line"] == 150
 
-    db.complete_task(tid, "failed", 1, summary, writer.output_lines, writer.log_bytes, truncated, evidence, bus_dir)
+    assert (
+        db.complete_task(tid, "failed", 1, summary, writer.output_lines, writer.log_bytes, truncated, evidence, bus_dir)
+        == "committed"
+    )
 
     # Smart default start_line=0 jumps to evidence window
     smart = output.read_output(tid, start_line=0)

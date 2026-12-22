@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import multiprocessing
 import os
 import sqlite3
 import stat
@@ -941,3 +943,1017 @@ def test_t10_post_popen_exception_cleans_up_spawned_process_group(
     finally:
         w.stop()
         th.join(timeout=5)
+
+
+def _create_v03_shell_db(db_path: Path, work: Path, task_id: str = "task_1700000100_11111111") -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'shell',
+            prompt TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'shell',
+            use_sandbox INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending',
+            exit_code INTEGER,
+            summary TEXT,
+            log_path TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO tasks (id, kind, prompt, cwd, status, exit_code, summary, log_path, created_at, updated_at)
+        VALUES (?, 'shell', 'echo stale', ?, 'pending', NULL, NULL, ?, '2026-01-01T00:00:00.000+00:00', '2026-01-01T00:00:00.000+00:00');
+        """,
+        (task_id, str(work), str(db_path.parent / "logs" / f"{task_id}.log")),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _mp_init_db_worker(bus_dir_str: str, barrier: object, errors: object) -> None:
+    try:
+        barrier.wait(timeout=10)
+        db.init_db(bus_dir_str)
+    except Exception as exc:  # pragma: no cover - captured via queue
+        errors.put(repr(exc))
+
+
+def test_atomic_migration_rollback_and_recovery_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1: Crash after adding queue_expires_at rolls back cleanly so retry cancels stale v0.3 tasks."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    db_path = bus_dir / "bus.db"
+    task_id = "task_1700000101_aaaaaaaa"
+    _create_v03_shell_db(db_path, work, task_id=task_id)
+
+    real_connect_db = db.connect_db
+    injected = {"boom": False}
+
+    class _FaultingConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+            cur = self._inner.execute(sql, *args, **kwargs)
+            if "ALTER TABLE tasks ADD COLUMN queue_expires_at" in sql and not injected["boom"]:
+                injected["boom"] = True
+                raise RuntimeError("simulated crash after adding queue_expires_at")
+            return cur
+
+        def close(self) -> None:
+            self._inner.close()
+
+    def _faulting_connect_db(b_dir: str | Path | None = None):
+        return _FaultingConn(real_connect_db(b_dir))
+
+    monkeypatch.setattr(db, "connect_db", _faulting_connect_db)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        db.init_db(bus_dir)
+    assert injected["boom"] is True
+    assert db_path not in db._INITIALIZED_DB_PATHS
+
+    # Verify full transactional rollback: column absent, user_version still 0, row still pending.
+    inspect_conn = sqlite3.connect(str(db_path))
+    try:
+        cols = {row[1] for row in inspect_conn.execute("PRAGMA table_info(tasks);").fetchall()}
+        uv = inspect_conn.execute("PRAGMA user_version;").fetchone()[0]
+        status = inspect_conn.execute("SELECT status FROM tasks WHERE id = ?;", (task_id,)).fetchone()[0]
+        assert "queue_expires_at" not in cols
+        assert uv == 0
+        assert status == "pending"
+    finally:
+        inspect_conn.close()
+
+    # Second init_db() completes atomically, cancels legacy pending shell task, sets user_version=2.
+    monkeypatch.setattr(db, "connect_db", real_connect_db)
+    db.init_db(bus_dir)
+    row = db.get_task(task_id, bus_dir=bus_dir)
+    assert row is not None and row["status"] == "cancelled" and row["exit_code"] == -15
+    verify_conn = sqlite3.connect(str(db_path))
+    try:
+        assert verify_conn.execute("PRAGMA user_version;").fetchone()[0] == db.CURRENT_SCHEMA_VERSION
+    finally:
+        verify_conn.close()
+
+
+@pytest.mark.parametrize("missing_item", ["evidence_json", "workspace_quarantine"])
+def test_partial_legacy_migration_still_cancels_stale_pending_shell_tasks(
+    tmp_path: Path,
+    missing_item: str,
+) -> None:
+    """P0-1: Pre-existing queue_expires_at with missing v2.0 column/table and user_version=0 still cancels stale tasks."""
+    bus_dir = tmp_path / f"bus-{missing_item}"
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    db_path = bus_dir / "bus.db"
+    task_id = "task_1700000102_bbbbbbbb"
+
+    bus_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    evidence_col = "" if missing_item == "evidence_json" else "evidence_json TEXT,"
+    conn.execute(
+        f"""
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'shell',
+            prompt TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'shell',
+            use_sandbox INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending',
+            exit_code INTEGER,
+            summary TEXT,
+            log_path TEXT NOT NULL,
+            workspace_key TEXT,
+            request_id TEXT,
+            request_fingerprint TEXT,
+            queue_expires_at TEXT,
+            output_lines INTEGER,
+            log_bytes INTEGER,
+            log_capped INTEGER NOT NULL DEFAULT 0,
+            readable_lines INTEGER,
+            truncated INTEGER NOT NULL DEFAULT 0,
+            {evidence_col}
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    if missing_item != "workspace_quarantine":
+        conn.execute(
+            """
+            CREATE TABLE workspace_quarantine (
+                workspace_key TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                pgid INTEGER NOT NULL,
+                quarantined_at TEXT NOT NULL,
+                reason TEXT NOT NULL
+            );
+            """
+        )
+    conn.execute(
+        """
+        INSERT INTO tasks (id, kind, prompt, cwd, status, queue_expires_at, log_path, created_at, updated_at)
+        VALUES (?, 'shell', 'echo stale', ?, 'pending', NULL, ?, '2026-01-01T00:00:00.000+00:00', '2026-01-01T00:00:00.000+00:00');
+        """,
+        (task_id, str(work), str(bus_dir / "logs" / f"{task_id}.log")),
+    )
+    conn.commit()
+    conn.close()
+
+    db.init_db(bus_dir)
+    row = db.get_task(task_id, bus_dir=bus_dir)
+    assert row is not None and row["status"] == "cancelled" and row["exit_code"] == -15
+    verify_conn = sqlite3.connect(str(db_path))
+    try:
+        assert verify_conn.execute("PRAGMA user_version;").fetchone()[0] == db.CURRENT_SCHEMA_VERSION
+    finally:
+        verify_conn.close()
+
+
+def test_healthy_v201_db_upgrade_preserves_pending_shell_tasks(tmp_path: Path) -> None:
+    """P0-1: Healthy v2.0.1 DB (all v2.0 cols + workspace_quarantine, user_version=0) keeps pending shell tasks."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    db_path = db.init_db(bus_dir)
+
+    # Enqueue a legitimate v2.0.1 pending task with queue_expires_at=NULL (Worker-governed TTL).
+    task, _ = db.enqueue_command("echo legit-v201", str(work), bus_dir=bus_dir)
+    assert task["queue_expires_at"] is None
+
+    # Downgrade header user_version to 0 to simulate pre-versioned healthy v2.0.1 DB.
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("PRAGMA user_version = 0;")
+        conn.commit()
+    finally:
+        conn.close()
+    db._INITIALIZED_DB_PATHS.discard(db_path)
+
+    db.init_db(bus_dir)
+    row = db.get_task(task["task_id"], bus_dir=bus_dir)
+    assert row is not None and row["status"] == "pending"
+    verify_conn = sqlite3.connect(str(db_path))
+    try:
+        assert verify_conn.execute("PRAGMA user_version;").fetchone()[0] == db.CURRENT_SCHEMA_VERSION
+    finally:
+        verify_conn.close()
+
+
+def test_multiprocess_concurrent_init_db_on_v03_db(tmp_path: Path) -> None:
+    """P0-1: Concurrent init_db() across multiple processes upgrades a v0.3 DB with zero errors."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    db_path = bus_dir / "bus.db"
+    task_id = "task_1700000103_cccccccc"
+    _create_v03_shell_db(db_path, work, task_id=task_id)
+
+    ctx = multiprocessing.get_context("spawn")
+    proc_count = 4
+    barrier = ctx.Barrier(proc_count)
+    errors = ctx.Queue()
+    procs = [
+        ctx.Process(target=_mp_init_db_worker, args=(str(bus_dir), barrier, errors))
+        for _ in range(proc_count)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=15)
+        assert p.exitcode == 0, f"Child process failed with exitcode={p.exitcode}"
+
+    collected: list[str] = []
+    while not errors.empty():
+        collected.append(errors.get())
+    assert collected == [], f"Unexpected init_db errors: {collected}"
+
+    row = db.get_task(task_id, bus_dir=bus_dir)
+    assert row is not None and row["status"] == "cancelled" and row["exit_code"] == -15
+    verify_conn = sqlite3.connect(str(db_path))
+    try:
+        assert verify_conn.execute("PRAGMA user_version;").fetchone()[0] == db.CURRENT_SCHEMA_VERSION
+        tables = {r[0] for r in verify_conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
+        assert "workspace_quarantine" in tables
+    finally:
+        verify_conn.close()
+
+
+def test_complete_task_state_guard_and_idempotency(tmp_path: Path) -> None:
+    """P0-3: complete_task enforces status='running', idempotent replay, conflict protection, and not_found."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    t, _ = db.enqueue_command("echo guard", str(work), workspace_key=str(work), bus_dir=bus_dir)
+    tid = t["task_id"]
+
+    # Non-existent ID -> not_found
+    assert (
+        db.complete_task("task_1700000999_deadbeef", "done", 0, "ok", bus_dir=bus_dir)
+        == "not_found"
+    )
+
+    # Pending row -> conflict (never overwritten)
+    assert db.complete_task(tid, "done", 0, "premature", bus_dir=bus_dir) == "conflict"
+    assert db.get_task(tid, bus_dir=bus_dir)["status"] == "pending"
+
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None and claimed["id"] == tid
+
+    evidence = {"exit_code": 0, "tail": ["ok"]}
+    kwargs = dict(
+        task_id=tid,
+        status="done",
+        exit_code=0,
+        summary="ok\n",
+        output_lines=1,
+        log_bytes=12,
+        log_capped=False,
+        readable_lines=1,
+        truncated=False,
+        evidence=evidence,
+        bus_dir=bus_dir,
+    )
+    assert db.complete_task(**kwargs) == "committed"
+    # Identical retry -> already_committed
+    assert db.complete_task(**kwargs) == "already_committed"
+
+    # Different terminal state or payload -> conflict and original row preserved
+    assert (
+        db.complete_task(**{**kwargs, "status": "failed", "exit_code": 1, "summary": "bad"})
+        == "conflict"
+    )
+    assert (
+        db.complete_task(**{**kwargs, "summary": "different summary"})
+        == "conflict"
+    )
+    final_row = db.get_task(tid, bus_dir=bus_dir)
+    assert final_row is not None
+    assert final_row["status"] == "done"
+    assert final_row["exit_code"] == 0
+    assert final_row["summary"] == "ok\n"
+    assert final_row["evidence"] == evidence
+
+
+def test_worker_self_heals_after_complete_task_lock_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-3: Transient complete_task failures hold workspace, pause all claims, expose degraded state, and self-heal."""
+    bus_dir = tmp_path / "bus"
+    work_a = tmp_path / "work_a"
+    work_b = tmp_path / "work_b"
+    work_a.mkdir()
+    work_b.mkdir()
+
+    real_complete = db.complete_task
+    lock_entered = threading.Event()
+    fail_state = {"enabled": True, "calls": 0}
+    notifications: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        worker_mod,
+        "send_notification",
+        lambda title, message: notifications.append((title, message)),
+    )
+
+    def _flaky_complete(*args: object, **kwargs: object):
+        task_id = kwargs.get("task_id") if "task_id" in kwargs else args[0]
+        if task_id == t_a["task_id"] and fail_state["enabled"]:
+            fail_state["calls"] += 1
+            lock_entered.set()
+            raise sqlite3.OperationalError("database is locked")
+        return real_complete(*args, **kwargs)
+
+    monkeypatch.setattr(db, "complete_task", _flaky_complete)
+
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.05,
+        max_workers=2,
+        skip_shell_probe=True,
+        notify=True,
+        notify_min_seconds=0.15,
+    )
+    w, th = _start_worker_thread(cfg)
+    try:
+        t_a, _ = db.enqueue_command("sleep 0.25 && echo a-done", str(work_a), bus_dir=bus_dir)
+        assert lock_entered.wait(timeout=5.0)
+
+        # Wait until execute_task exhausts its 3 initial attempts and enters degraded mode.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            hs = db.read_host_state(bus_dir)
+            if hs and hs.get("degraded") is True:
+                break
+            time.sleep(0.02)
+
+        hs = db.read_host_state(bus_dir)
+        assert hs is not None
+        assert hs["degraded"] is True
+        assert hs["pending_completions"] == 1
+        assert "database is locked" in (hs.get("last_persistence_error") or "")
+        assert notifications == []
+        assert db.canonicalize_cwd(str(work_a)) in w._busy_workspaces
+        assert db.get_task(t_a["task_id"], bus_dir=bus_dir)["status"] == "running"
+
+        # Enqueue tasks in both the same workspace and a different workspace while degraded.
+        t_b, _ = db.enqueue_command("echo b-waits", str(work_b), bus_dir=bus_dir)
+        t_a2, _ = db.enqueue_command("echo a2-waits", str(work_a), bus_dir=bus_dir)
+        time.sleep(0.3)
+        assert db.get_task(t_b["task_id"], bus_dir=bus_dir)["status"] == "pending"
+        assert db.get_task(t_a2["task_id"], bus_dir=bus_dir)["status"] == "pending"
+        assert notifications == []
+        assert fail_state["calls"] >= 3
+
+        # Clear fault -> worker flushes buffered completion, clears degraded mode, notifies, and resumes queue.
+        fail_state["enabled"] = False
+        r_a = _wait_terminal(t_a["task_id"], bus_dir, timeout=6.0)
+        r_b = _wait_terminal(t_b["task_id"], bus_dir, timeout=6.0)
+        r_a2 = _wait_terminal(t_a2["task_id"], bus_dir, timeout=6.0)
+        assert r_a["status"] == "done" and "a-done" in r_a["summary"]
+        assert r_b["status"] == "done" and "b-waits" in r_b["summary"]
+        assert r_a2["status"] == "done" and "a2-waits" in r_a2["summary"]
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            hs_after = db.read_host_state(bus_dir)
+            if (
+                hs_after
+                and hs_after.get("degraded") is False
+                and hs_after.get("pending_completions") == 0
+                and len(notifications) == 1
+            ):
+                break
+            time.sleep(0.02)
+        hs_after = db.read_host_state(bus_dir)
+        assert hs_after is not None
+        assert hs_after["degraded"] is False
+        assert hs_after["pending_completions"] == 0
+        assert "last_persistence_error" not in hs_after
+        assert len(notifications) == 1
+        assert t_a["task_id"] in notifications[0][1]
+    finally:
+        w.stop()
+        th.join(timeout=5)
+
+
+def test_worker_conflict_on_complete_task_releases_queue_without_notification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-3: When complete_task returns 'conflict', Worker logs ERROR, skips notification, and keeps draining."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+
+    real_complete = db.complete_task
+    conflict_seen = threading.Event()
+    notifications: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        worker_mod,
+        "send_notification",
+        lambda title, message: notifications.append((title, message)),
+    )
+
+    def _conflict_once(*args: object, **kwargs: object):
+        task_id = kwargs.get("task_id") if "task_id" in kwargs else args[0]
+        if task_id == t1["task_id"]:
+            conflict_seen.set()
+            return "conflict"
+        return real_complete(*args, **kwargs)
+
+    monkeypatch.setattr(db, "complete_task", _conflict_once)
+
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.05,
+        max_workers=1,
+        skip_shell_probe=True,
+        notify=True,
+        notify_min_seconds=0.05,
+    )
+    w, th = _start_worker_thread(cfg)
+    try:
+        t1, _ = db.enqueue_command("sleep 0.1 && echo conflicted", str(work), bus_dir=bus_dir)
+        assert conflict_seen.wait(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and db.canonicalize_cwd(str(work)) in w._busy_workspaces:
+            time.sleep(0.02)
+        assert db.canonicalize_cwd(str(work)) not in w._busy_workspaces
+        assert notifications == []
+
+        # Manually fix the mocked running row so the DB mutex allows t2 to be claimed.
+        conn = db.connect_db(bus_dir)
+        try:
+            conn.execute("UPDATE tasks SET status = 'interrupted' WHERE id = ?;", (t1["task_id"],))
+        finally:
+            conn.close()
+
+        t2, _ = db.enqueue_command("echo next-ok", str(work), bus_dir=bus_dir)
+        r2 = _wait_terminal(t2["task_id"], bus_dir, timeout=5.0)
+        assert r2["status"] == "done" and "next-ok" in r2["summary"]
+        hs = db.read_host_state(bus_dir)
+        assert hs is not None and hs["degraded"] is False and hs["pending_completions"] == 0
+    finally:
+        w.stop()
+        th.join(timeout=5)
+
+
+def test_worker_host_state_write_failures_emit_rate_limited_error_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P0-3: Persistent host_state.json write failures emit rate-limited ERROR logs instead of silent DEBUG."""
+    bus_dir = tmp_path / "bus"
+    cfg = WorkerConfig(bus_dir=bus_dir, skip_shell_probe=True, notify=False)
+    w = HostCommandWorker(cfg)
+
+    fake_now = {"t": 100.0}
+    monkeypatch.setattr(worker_mod.time, "monotonic", lambda: fake_now["t"])
+
+    def _boom_write(_payload: dict, bus_dir: str | Path | None = None) -> Path:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(db, "write_host_state", _boom_write)
+
+    with caplog.at_level(logging.DEBUG, logger="agy_bus.worker"):
+        w._write_host_state(force=True)
+        fake_now["t"] = 105.0
+        w._write_host_state(force=True)
+        fake_now["t"] = 129.0
+        w._write_host_state(force=True)
+        fake_now["t"] = 131.0
+        w._write_host_state(force=True)
+
+    error_recs = [r for r in caplog.records if r.levelno == logging.ERROR]
+    debug_recs = [r for r in caplog.records if r.levelno == logging.DEBUG and "suppressed" in r.message]
+    assert len(error_recs) == 2
+    assert len(debug_recs) == 2
+    assert "consecutive_failures=1" in error_recs[0].message
+    assert "consecutive_failures=4" in error_recs[1].message
+
+
+def test_init_db_and_reads_do_not_block_on_wal_writer_and_rebuild_missing_index(tmp_path: Path) -> None:
+    """H1 + L4: Initialized WAL DB stays non-blocking for readers under a writer; missing index is rebuilt."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    db_path = db.init_db(bus_dir)
+    task, _ = db.enqueue_command("echo wal-read", str(work), bus_dir=bus_dir)
+
+    writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE;")
+        # Simulate a brand-new process with an empty initialization cache.
+        db._INITIALIZED_DB_PATHS.discard(db_path)
+
+        t0 = time.monotonic()
+        with db.db_busy_timeout(200):
+            db.init_db(bus_dir)
+            tasks = db.list_tasks(bus_dir=bus_dir)
+            fetched = db.get_task(task["task_id"], bus_dir=bus_dir)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5, f"Read path blocked behind WAL writer for {elapsed:.3f}s"
+        assert db_path in db._INITIALIZED_DB_PATHS
+        assert len(tasks) == 1 and tasks[0]["id"] == task["task_id"]
+        assert fetched is not None and fetched["id"] == task["task_id"]
+        writer.execute("COMMIT;")
+    finally:
+        writer.close()
+
+    # L4: Dropping an index causes the read-only fast path to fall through and rebuild it.
+    idx_conn = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        idx_conn.execute("DROP INDEX idx_tasks_request_id;")
+    finally:
+        idx_conn.close()
+    db._INITIALIZED_DB_PATHS.discard(db_path)
+    db.init_db(bus_dir)
+    verify_conn = sqlite3.connect(str(db_path))
+    try:
+        indexes = {
+            r[0]
+            for r in verify_conn.execute("SELECT name FROM sqlite_master WHERE type='index';").fetchall()
+        }
+        assert "idx_tasks_request_id" in indexes
+    finally:
+        verify_conn.close()
+
+
+def test_init_db_non_wal_respects_busy_timeout_budget(tmp_path: Path) -> None:
+    """L5: Switching a locked non-WAL DB respects db_busy_timeout instead of hanging 5s."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    db_path = bus_dir / "bus.db"
+    _create_v03_shell_db(db_path, work)
+
+    writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    try:
+        assert writer.execute("PRAGMA journal_mode;").fetchone()[0].lower() != "wal"
+        writer.execute("BEGIN IMMEDIATE;")
+        t0 = time.monotonic()
+        with db.db_busy_timeout(150):
+            with pytest.raises(sqlite3.OperationalError):
+                db.init_db(bus_dir)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"init_db exceeded busy_timeout budget ({elapsed:.3f}s)"
+        assert db_path not in db._INITIALIZED_DB_PATHS
+        writer.execute("ROLLBACK;")
+    finally:
+        writer.close()
+
+
+def test_shutdown_flushes_pending_completion_while_other_task_still_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1a: After stop(), buffered completion A is flushed while task B is still executing."""
+    bus_dir = tmp_path / "bus"
+    work_a = tmp_path / "work_a"
+    work_b = tmp_path / "work_b"
+    work_a.mkdir()
+    work_b.mkdir()
+    release_b = tmp_path / "release_b"
+
+    real_complete = db.complete_task
+    fail_state = {"enabled": True, "t_a_id": None}
+    lock_entered = threading.Event()
+
+    def _flaky_complete(*args: object, **kwargs: object):
+        task_id = kwargs.get("task_id") if "task_id" in kwargs else args[0]
+        if fail_state["t_a_id"] and task_id == fail_state["t_a_id"] and fail_state["enabled"]:
+            lock_entered.set()
+            raise sqlite3.OperationalError("database is locked")
+        return real_complete(*args, **kwargs)
+
+    monkeypatch.setattr(db, "complete_task", _flaky_complete)
+
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.05,
+        max_workers=2,
+        skip_shell_probe=True,
+        notify=False,
+        shutdown_flush_timeout=2.0,
+    )
+    w, th = _start_worker_thread(cfg)
+    try:
+        t_a, _ = db.enqueue_command("echo a-done", str(work_a), bus_dir=bus_dir)
+        fail_state["t_a_id"] = t_a["task_id"]
+        t_b, _ = db.enqueue_command(
+            f"while [ ! -f {release_b} ]; do sleep 0.05; done; echo b-done",
+            str(work_b),
+            timeout_seconds=10,
+            bus_dir=bus_dir,
+        )
+        assert lock_entered.wait(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with w._lock:
+                has_a = t_a["task_id"] in w._pending_completions
+            b_row = db.get_task(t_b["task_id"], bus_dir=bus_dir)
+            if has_a and b_row and b_row["status"] == "running":
+                break
+            time.sleep(0.02)
+        with w._lock:
+            assert t_a["task_id"] in w._pending_completions
+        assert db.get_task(t_b["task_id"], bus_dir=bus_dir)["status"] == "running"
+
+        # Request shutdown while A is pending flush and B is still blocked on release_b.
+        w.stop()
+        time.sleep(0.15)
+        fail_state["enabled"] = False
+
+        # A must be committed during shutdown drain BEFORE B is allowed to exit.
+        r_a = _wait_terminal(t_a["task_id"], bus_dir, timeout=2.0)
+        assert r_a["status"] == "done" and "a-done" in r_a["summary"]
+        assert db.get_task(t_b["task_id"], bus_dir=bus_dir)["status"] == "running"
+
+        release_b.write_text("go", encoding="utf-8")
+        th.join(timeout=5.0)
+        assert not th.is_alive()
+        r_b = db.get_task(t_b["task_id"], bus_dir=bus_dir)
+        assert r_b is not None and r_b["status"] == "done" and "b-done" in r_b["summary"]
+    finally:
+        release_b.write_text("go", encoding="utf-8")
+        w.stop()
+        th.join(timeout=5.0)
+
+
+def test_shutdown_grace_period_flushes_pending_completion_without_active_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1b: With no in-flight tasks, stop() retries flushing within shutdown_flush_timeout until DB unlocks."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+
+    real_complete = db.complete_task
+    fail_state = {"enabled": True, "t_a_id": None}
+
+    def _flaky_complete(*args: object, **kwargs: object):
+        task_id = kwargs.get("task_id") if "task_id" in kwargs else args[0]
+        if fail_state["t_a_id"] and task_id == fail_state["t_a_id"] and fail_state["enabled"]:
+            raise sqlite3.OperationalError("database is locked")
+        return real_complete(*args, **kwargs)
+
+    monkeypatch.setattr(db, "complete_task", _flaky_complete)
+
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.05,
+        max_workers=1,
+        skip_shell_probe=True,
+        notify=False,
+        shutdown_flush_timeout=2.0,
+    )
+    w, th = _start_worker_thread(cfg)
+    try:
+        t_a, _ = db.enqueue_command("echo grace-ok", str(work), bus_dir=bus_dir)
+        fail_state["t_a_id"] = t_a["task_id"]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with w._lock:
+                ready = t_a["task_id"] in w._pending_completions and not w._active_futures
+            if ready:
+                break
+            time.sleep(0.02)
+        with w._lock:
+            assert t_a["task_id"] in w._pending_completions
+            assert not w._active_futures
+
+        w.stop()
+        timer = threading.Timer(0.3, lambda: fail_state.__setitem__("enabled", False))
+        timer.start()
+        try:
+            th.join(timeout=4.0)
+        finally:
+            timer.cancel()
+
+        assert not th.is_alive()
+        with w._lock:
+            assert w._pending_completions == {}
+        r_a = db.get_task(t_a["task_id"], bus_dir=bus_dir)
+        assert r_a is not None and r_a["status"] == "done" and "grace-ok" in r_a["summary"]
+    finally:
+        fail_state["enabled"] = False
+        w.stop()
+        th.join(timeout=5.0)
+
+
+def test_worker_programming_error_writes_fallback_failed_and_does_not_degrade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """L2 + L1: Deterministic ProgrammingError never stalls queue and attempts fallback failed terminal write."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    real_complete = db.complete_task
+    notifications: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        worker_mod,
+        "send_notification",
+        lambda title, message: notifications.append((title, message)),
+    )
+
+    targets: dict[str, str | None] = {"t1": None, "t2": None}
+
+    def _prog_err_on_normal(*args: object, **kwargs: object):
+        task_id = kwargs.get("task_id") if "task_id" in kwargs else args[0]
+        if targets["t1"] and task_id == targets["t1"] and kwargs.get("status") == "done":
+            raise sqlite3.ProgrammingError("bad binding")
+        if targets["t2"] and task_id == targets["t2"]:
+            raise sqlite3.ProgrammingError("always broken")
+        return real_complete(*args, **kwargs)
+
+    monkeypatch.setattr(db, "complete_task", _prog_err_on_normal)
+
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.05,
+        max_workers=1,
+        skip_shell_probe=True,
+        notify=True,
+        notify_min_seconds=0.01,
+    )
+    with caplog.at_level(logging.ERROR, logger="agy_bus.worker"):
+        w, th = _start_worker_thread(cfg)
+        try:
+            # Case 1: Original write fails with ProgrammingError, fallback failed write succeeds.
+            t1, _ = db.enqueue_command("echo will-fallback", str(work), bus_dir=bus_dir)
+            targets["t1"] = t1["task_id"]
+            r1 = _wait_terminal(t1["task_id"], bus_dir, timeout=5.0)
+            assert r1["status"] == "failed"
+            assert r1["exit_code"] == -1
+            assert "ProgrammingError" in (r1["summary"] or "")
+            assert not w._pending_completions
+            hs1 = db.read_host_state(bus_dir)
+            assert hs1 is not None and hs1["degraded"] is False and hs1["pending_completions"] == 0
+            assert notifications == []
+
+            # Case 2: Both normal and fallback fail with ProgrammingError -> no permanent degrade, explicit ERROR.
+            t2, _ = db.enqueue_command("echo double-fail", str(work), bus_dir=bus_dir)
+            targets["t2"] = t2["task_id"]
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if any(t2["task_id"] in r.message and "may remain 'running'" in r.message for r in caplog.records):
+                    break
+                time.sleep(0.02)
+            assert any(
+                t2["task_id"] in r.message and "may remain 'running'" in r.message
+                for r in caplog.records
+            )
+            assert not w._pending_completions
+            assert db.canonicalize_cwd(str(work)) not in w._busy_workspaces
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                hs2 = db.read_host_state(bus_dir)
+                if hs2 is not None and hs2["degraded"] is False and hs2["pending_completions"] == 0:
+                    break
+                time.sleep(0.02)
+            hs2 = db.read_host_state(bus_dir)
+            assert hs2 is not None and hs2["degraded"] is False and hs2["pending_completions"] == 0
+            assert notifications == []
+        finally:
+            w.stop()
+            th.join(timeout=5.0)
+
+
+def test_write_host_state_serializes_concurrent_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L3: Concurrent _write_host_state calls serialize so an older degraded=True write never overwrites degraded=False."""
+    bus_dir = tmp_path / "bus"
+    db.init_db(bus_dir)
+    cfg = WorkerConfig(bus_dir=bus_dir, skip_shell_probe=True, notify=False)
+    w = HostCommandWorker(cfg)
+    w._pending_completions["task_1700000200_12345678"] = {
+        "ws_key": str(tmp_path),
+        "cwd": str(tmp_path),
+        "complete_kwargs": {"status": "done", "exit_code": 0},
+        "spawned": True,
+        "exec_elapsed": 0.1,
+        "attempts": 3,
+        "next_retry_at": time.monotonic() + 10.0,
+        "last_error": "old lock error",
+    }
+
+    real_write = db.write_host_state
+    first_in_write = threading.Event()
+    release_first = threading.Event()
+    written_order: list[bool] = []
+
+    def _ordered_write(payload: dict, bus_dir: str | Path | None = None) -> Path:
+        degraded = bool(payload.get("degraded"))
+        written_order.append(degraded)
+        if degraded:
+            first_in_write.set()
+            assert release_first.wait(timeout=5.0)
+        return real_write(payload, bus_dir=bus_dir)
+
+    monkeypatch.setattr(db, "write_host_state", _ordered_write)
+
+    t1 = threading.Thread(target=lambda: w._write_host_state(force=True))
+    t2 = threading.Thread(target=lambda: w._write_host_state(force=True))
+    t1.start()
+    assert first_in_write.wait(timeout=5.0)
+
+    # Clear degraded state while t1 is paused inside write_host_state, then start t2.
+    with w._lock:
+        w._pending_completions.clear()
+    t2.start()
+    time.sleep(0.1)
+    assert written_order == [True], "t2 bypassed _host_state_lock while t1 was still writing"
+
+    release_first.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert written_order == [True, False]
+    final_state = db.read_host_state(bus_dir)
+    assert final_state is not None
+    assert final_state["degraded"] is False
+    assert final_state["pending_completions"] == 0
+    assert final_state["active_tasks"] == 0
+
+
+def test_complete_task_evidence_key_order_idempotency(tmp_path: Path) -> None:
+    """Polish: Identical evidence dicts with different key ordering return already_committed."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    task, _ = db.enqueue_command("echo ev", str(work), workspace_key=str(work), bus_dir=bus_dir)
+    tid = task["task_id"]
+    claimed = db.claim_next_task(bus_dir=bus_dir)
+    assert claimed is not None and claimed["id"] == tid
+
+    base = dict(
+        task_id=tid,
+        status="done",
+        exit_code=0,
+        summary="ev\n",
+        output_lines=1,
+        log_bytes=10,
+        log_capped=False,
+        readable_lines=1,
+        truncated=False,
+        bus_dir=bus_dir,
+    )
+    assert (
+        db.complete_task(**base, evidence={"b": 2, "a": {"y": 10, "x": 20}})
+        == "committed"
+    )
+    assert (
+        db.complete_task(**base, evidence={"a": {"x": 20, "y": 10}, "b": 2})
+        == "already_committed"
+    )
+    assert (
+        db.complete_task(**base, evidence={"a": {"x": 20, "y": 99}, "b": 2})
+        == "conflict"
+    )
+    assert (
+        db.complete_task(**base, evidence={"a": {"x": True, "y": 10}, "b": 2})
+        == "conflict"
+    )
+
+
+def test_shutdown_budget_bounded_with_many_pending_and_sustained_write_lock(tmp_path: Path) -> None:
+    """M-1: Multiple pending completions and main-loop DB lock stay strictly within shutdown budget."""
+    bus_dir = tmp_path / "bus"
+    db_path = db.init_db(bus_dir)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    # Part 1: _final_flush_on_shutdown() with 4 pending entries under sustained SQLite write lock.
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.05,
+        skip_shell_probe=True,
+        notify=False,
+        shutdown_flush_timeout=1.0,
+    )
+    w = HostCommandWorker(cfg)
+    for idx in range(4):
+        tid = f"task_170000030{idx}_deadbeef"
+        w._pending_completions[tid] = {
+            "ws_key": f"{work}-{idx}",
+            "cwd": str(work),
+            "complete_kwargs": {
+                "task_id": tid,
+                "status": "done",
+                "exit_code": 0,
+                "summary": "ok\n",
+                "output_lines": 1,
+                "log_bytes": 3,
+                "log_capped": False,
+                "readable_lines": 1,
+                "truncated": False,
+                "evidence": None,
+                "bus_dir": bus_dir,
+            },
+            "spawned": False,
+            "exec_elapsed": 0.0,
+            "attempts": 3,
+            "next_retry_at": time.monotonic() - 1.0,
+            "last_error": "database is locked",
+        }
+
+    holder = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE;")
+        t0 = time.monotonic()
+        w._final_flush_on_shutdown()
+        flush_elapsed = time.monotonic() - t0
+        # Without deadline clamping + lock early-break, 4 items would take >= 4 * 0.5s * retries.
+        assert flush_elapsed < 1.8, f"_final_flush_on_shutdown exceeded budget: {flush_elapsed:.3f}s"
+        assert len(w._pending_completions) == 4
+    finally:
+        holder.execute("ROLLBACK;")
+        holder.close()
+
+    # Part 2: Running worker main loop holding a sustained write lock responds to stop() quickly (~1s, not 10s).
+    bus_dir2 = tmp_path / "bus2"
+    db_path2 = db.init_db(bus_dir2)
+    cfg2 = WorkerConfig(
+        bus_dir=bus_dir2,
+        poll_interval=0.05,
+        skip_shell_probe=True,
+        notify=False,
+        shutdown_flush_timeout=0.6,
+    )
+    w2, th2 = _start_worker_thread(cfg2)
+    holder2 = sqlite3.connect(str(db_path2), timeout=5.0, isolation_level=None)
+    try:
+        holder2.execute("BEGIN IMMEDIATE;")
+        time.sleep(0.15)
+        t1 = time.monotonic()
+        w2.stop()
+        th2.join(timeout=5.0)
+        stop_elapsed = time.monotonic() - t1
+        assert not th2.is_alive()
+        assert stop_elapsed < 2.5, f"Worker stop() blocked behind sustained write lock for {stop_elapsed:.3f}s"
+    finally:
+        if holder2.in_transaction:
+            holder2.execute("ROLLBACK;")
+        holder2.close()
+        w2.stop()
+        th2.join(timeout=5.0)
+
+
+def test_host_state_active_tasks_drops_to_zero_immediately_on_completion(tmp_path: Path) -> None:
+    """L-1: host_state.json reports active_tasks=0 immediately after task completion (not stale 1 for 20s)."""
+    bus_dir = tmp_path / "bus"
+    work = tmp_path / "work"
+    work.mkdir()
+    cfg = WorkerConfig(
+        bus_dir=bus_dir,
+        poll_interval=0.05,
+        max_workers=2,
+        skip_shell_probe=True,
+        notify=False,
+        heartbeat_interval=20.0,
+    )
+    w, th = _start_worker_thread(cfg)
+    try:
+        t, _ = db.enqueue_command("echo quick", str(work), bus_dir=bus_dir)
+        r = _wait_terminal(t["task_id"], bus_dir, timeout=5.0)
+        assert r["status"] == "done"
+
+        # Immediately read host_state.json without waiting for the 20s heartbeat.
+        deadline = time.monotonic() + 0.5
+        hs = db.read_host_state(bus_dir)
+        while time.monotonic() < deadline and (hs is None or hs.get("active_tasks") != 0):
+            time.sleep(0.01)
+            hs = db.read_host_state(bus_dir)
+        assert hs is not None
+        assert hs["active_tasks"] == 0
+        assert hs["degraded"] is False
+        assert hs["pending_completions"] == 0
+    finally:
+        w.stop()
+        th.join(timeout=5.0)
+
+    hs_after_stop = db.read_host_state(bus_dir)
+    assert hs_after_stop is not None
+    assert hs_after_stop["active_tasks"] == 0

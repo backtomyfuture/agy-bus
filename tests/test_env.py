@@ -196,9 +196,14 @@ def test_allowed_roots_uses_commonpath_and_realpath(tmp_path: Path) -> None:
     assert env.is_cwd_allowed(str(sym), roots) is False
     assert env.is_cwd_allowed(str(evil), []) is True
     assert env.is_cwd_allowed(str(evil), ["relative/root"]) is False
-    # F3: fail closed if AGY_ALLOWED_ROOTS is non-empty and contains only relative entries.
+    # F3: fail closed if AGY_ALLOWED_ROOTS is non-empty and contains only relative entries or separators.
     with pytest.raises(ValueError, match="no valid absolute paths"):
         env.parse_allowed_roots("relative/only:another/rel")
+    for sep_only in (":", "::", " : : "):
+        with pytest.raises(ValueError, match="no valid absolute paths"):
+            env.parse_allowed_roots(sep_only)
+    for empty_val in (None, "", "   "):
+        assert env.parse_allowed_roots(empty_val) == []
 
 
 def test_resolve_workspace_key_git_subdir_and_worktree(
