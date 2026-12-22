@@ -59,7 +59,23 @@ _INIT_LOCK = threading.Lock()
 _INITIALIZED_DB_PATHS: set[Path] = set()
 _DB_BUSY_TIMEOUT_MS: ContextVar[int | None] = ContextVar("agy_bus_db_busy_timeout_ms", default=None)
 
-DEFAULT_BUS_DIR = Path(__file__).resolve().parents[2] / ".agy_bus"
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_BUS_DIR = SOURCE_ROOT / ".agy_bus"
+
+
+def _default_bus_dir() -> Path:
+    """Keep existing queues in place; refuse to choose between distinct existing stores."""
+    source_tree = (SOURCE_ROOT / "pyproject.toml").is_file() and (SOURCE_ROOT / "src" / "agy_bus").is_dir()
+    source_legacy = DEFAULT_BUS_DIR if source_tree else None
+    installed_legacy = Path.home() / ".agy-bus" / ".agy_bus"
+    new_dir = Path.home() / ".local" / "state" / "agy-bus"
+    candidates = [p for p in (source_legacy, installed_legacy, new_dir) if p is not None and (p / "bus.db").exists()]
+    unique = {p.resolve() for p in candidates}
+    if len(unique) > 1:
+        raise OSError("Multiple agy-bus databases found; set AGY_BUS_DIR explicitly")
+    if candidates:
+        return candidates[0]
+    return new_dir
 
 
 @contextmanager
@@ -115,7 +131,7 @@ def get_bus_dir(bus_dir: str | Path | None = None) -> Path:
     env_dir = os.environ.get("AGY_BUS_DIR")
     if env_dir and env_dir.strip():
         return Path(os.path.realpath(os.path.expanduser(env_dir.strip())))
-    return DEFAULT_BUS_DIR
+    return _default_bus_dir()
 
 
 def get_db_path(bus_dir: str | Path | None = None) -> Path:
@@ -776,8 +792,8 @@ def enqueue_command(
 
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
         raise ValueError("timeout_seconds must be an integer")
-    if not 1 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
-        raise ValueError(f"timeout_seconds must be between 1 and {MAX_TIMEOUT_SECONDS}, got: {timeout_seconds}")
+    if not 0 <= timeout_seconds <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"timeout_seconds must be between 0 and {MAX_TIMEOUT_SECONDS}, got: {timeout_seconds}")
 
     if queue_ttl_seconds is not None:
         if isinstance(queue_ttl_seconds, bool) or not isinstance(queue_ttl_seconds, int):

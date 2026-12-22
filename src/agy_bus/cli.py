@@ -21,7 +21,7 @@ from agy_bus import __version__, db, env, mcp_server, output, worker
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PLIST_LABEL = "com.local.agy-bus.worker"
-PLIST_TEMPLATE_PATH = PROJECT_ROOT / "scripts" / "com.local.agy-bus.worker.plist.example"
+PLIST_TEMPLATE_PATH = Path(__file__).resolve().parent / "worker.plist.example"
 
 RECOMMENDED_MCP_DESCRIPTION = """\
 Host macOS shell command runner for tests, builds, linters, package managers (npm/node/pytest/uv), gh CLI, and host-side scripts that need real host PATH, network, or credentials.
@@ -115,6 +115,10 @@ def _render_plist(
             old_dir = existing_data.get("WorkingDirectory")
             same_dir = isinstance(old_dir, str) and old_dir == resolved_dir
             if isinstance(old_env, dict):
+                old_bus = old_env.get("AGY_BUS_DIR")
+                if Path(__file__).resolve().parent.parent.name == "site-packages" and isinstance(old_bus, str):
+                    if Path(os.path.expanduser(old_bus)).resolve() != db.get_bus_dir():
+                        raise OSError(f"Existing LaunchAgent uses {old_bus}; set AGY_BUS_DIR to the existing database before reinstalling")
                 for key, value in old_env.items():
                     if not isinstance(key, str) or not isinstance(value, str):
                         continue
@@ -130,6 +134,21 @@ def _render_plist(
                         preserved_keys.append(key)
                     env_vars[key] = value
 
+    source_worker = project_dir / ".venv" / "bin" / "agy-bus-worker"
+    if Path(__file__).resolve().parent.parent.name == "site-packages":
+        source_worker = Path(sys.executable).parent / "agy-bus-worker"
+        if not source_worker.is_file():
+            raise OSError(f"Worker executable not found: {source_worker}")
+    bus_path = db.get_bus_dir()
+    if "AGY_BUS_DIR" in preserved_keys:
+        old_bus_path = Path(os.path.expanduser(env_vars["AGY_BUS_DIR"])).resolve()
+        if old_bus_path != bus_path:
+            raise OSError(f"Existing LaunchAgent uses {old_bus_path}, but this process uses {bus_path}; set AGY_BUS_DIR explicitly before reinstalling")
+    env_vars["AGY_BUS_DIR"] = str(bus_path)
+    plist_data["ProgramArguments"] = [str(source_worker)]
+    plist_data["WorkingDirectory"] = str(Path.home() if Path(__file__).resolve().parent.parent.name == "site-packages" else project_dir)
+    plist_data["StandardOutPath"] = str(bus_path / "logs" / "worker.launchd.stdout.log")
+    plist_data["StandardErrorPath"] = str(bus_path / "logs" / "worker.launchd.stderr.log")
     plist_data["EnvironmentVariables"] = env_vars
     output_bytes = plistlib.dumps(plist_data, sort_keys=False)
     # Sanity-parse rendered XML before writing to disk.
@@ -650,7 +669,16 @@ def _cmd_install_service(target_dir: str | None = None, no_load: bool = False) -
         print(f"Plist template not found: {PLIST_TEMPLATE_PATH}", file=sys.stderr)
         return 1
     plist_path = get_plist_path()
-    rendered, preserved = _render_plist(project_dir, existing_plist_path=plist_path)
+    try:
+        rendered, preserved = _render_plist(project_dir, existing_plist_path=plist_path)
+        if not no_load:
+            config = plistlib.loads(rendered.encode("utf-8"))
+            logs_dir = Path(config["EnvironmentVariables"]["AGY_BUS_DIR"]) / "logs"
+            db._ensure_private_dir(logs_dir.parent)
+            db._ensure_private_dir(logs_dir)
+    except (OSError, ValueError) as exc:
+        print(f"Cannot prepare LaunchAgent: {exc}", file=sys.stderr)
+        return 1
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     plist_path.write_text(rendered, encoding="utf-8")
     print(f"Wrote LaunchAgent plist: {plist_path}")
@@ -732,6 +760,9 @@ def _cmd_update(no_restart: bool) -> int:
     git_bin = shutil.which("git")
     uv_bin = shutil.which("uv")
 
+    if Path(__file__).resolve().parent.parent.name == "site-packages":
+        print("This is a package installation. Update it with the package manager used to install it (uv tool, pipx, or pip).", file=sys.stderr)
+        return 1
     if not (PROJECT_ROOT / ".git").exists() or not git_bin:
         reason = (
             f"{PROJECT_ROOT} is not a git clone (likely a tarball install)"
