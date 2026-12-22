@@ -273,11 +273,11 @@ agy-bus worker | mcp        # 前台运行 Worker 或 stdio MCP 服务
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `AGY_BUS_DIR` | `<项目目录>/.agy_bus` | 运行时状态目录（`bus.db`、`host_state.json`、`worker.lock`、`logs/`） |
+| `AGY_BUS_DIR` | `~/.local/state/agy-bus` | 运行时状态目录（`bus.db`、`host_state.json`、`worker.lock`、`logs/`） |
 | `AGY_POLL_INTERVAL` | `0.5` | 空闲轮询上限秒数（活跃期自适应 `0.05 → 0.1 → 0.25 → 0.5s`） |
 | `AGY_MAX_WORKERS` | `2` | 跨不同 Git 工作树根的最大并发任务数（某任务 Git 探测失败时对其父子目录保守串行） |
 | `AGY_MAX_WORKSPACE_PROBES_PER_TICK` | `16` | 单轮轮询最多探测 Git 工作树根的唯一待处理 `cwd` 数量（`>= 1`），超出部分延后至下一短轮询周期 |
-| `AGY_TASK_TIMEOUT` | `120` | 仅当任务记录缺少显式超时时生效的 Worker 侧回退值（整数 `>= 1` 秒，无 3600 上限）。MCP `run_host_command` 省略 `timeout_seconds` 时固定使用 `120s`（显式传参校验范围 `1..3600` 秒）；若迁移自 v0.3 的 plist 保留了 `AGY_TASK_TIMEOUT=1800`，`agy-bus doctor` 会给出非阻断提示而非静默篡改 |
+| `AGY_TASK_TIMEOUT` | `120` | 仅当任务记录缺少显式超时时生效的 Worker 侧回退值（整数 `>= 1` 秒，无 3600 上限）。MCP `run_host_command` 省略 `timeout_seconds` 时固定使用 `120s`（显式传参范围 `0..3600` 秒，`0` 继承 Worker 设置）；若迁移自 v0.3 的 plist 保留了 `AGY_TASK_TIMEOUT=1800`，`agy-bus doctor` 会给出非阻断提示而非静默篡改 |
 | `AGY_QUEUE_TTL` | `300` | 排队最大存活秒数，超时自动取消 |
 | `AGY_HEARTBEAT_INTERVAL` | `20.0` | Worker 刷新 `host_state.json` 心跳间隔秒数（`>= 1.0`） |
 | `AGY_RETENTION_DAYS` | `14` | 自动清理终态任务与日志的保留天数（`>= 0`） |

@@ -79,3 +79,20 @@ jobs:
           uv pip install --python .venv-compat/bin/python --no-deps .
           uv pip install --python .venv-compat/bin/python "${{ matrix.mcp_spec }}" "${{ matrix.pydantic_spec }}" "pytest>=8.0.0"
           .venv-compat/bin/pytest -v tests/test_metadata_and_docs.py tests/test_mcp_cli.py
+
+  wheel-install:
+    name: Wheel installation (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Build and verify isolated installation
+        run: |
+          uv build
+          uv run --frozen python scripts/check_wheel_install.py

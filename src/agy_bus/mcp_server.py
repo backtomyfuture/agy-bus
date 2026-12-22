@@ -478,7 +478,7 @@ async def _run_host_command_impl(
 async def run_host_command(
     command: Annotated[str, Field(description="Shell command run via /bin/bash -c.")],
     cwd: Annotated[str, Field(description="Absolute working directory.")],
-    timeout_seconds: Annotated[int, Field(description="Timeout in seconds (1..3600).")] = 120,
+    timeout_seconds: Annotated[int, Field(description="Timeout in seconds (0 inherits Worker default; 1..3600 explicit).")] = 120,
     wait_seconds: Annotated[int, Field(description="Wait seconds (0..max_wait; -1 default).")] = -1,
     request_id: Annotated[str, Field(description="Optional idempotency key.")] = "",
 ) -> CallToolResult:

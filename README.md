@@ -273,11 +273,11 @@ agy-bus worker | mcp        # Run Worker or stdio MCP server in the foreground
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `AGY_BUS_DIR` | `<project_dir>/.agy_bus` | Runtime state directory (`bus.db`, `host_state.json`, `worker.lock`, `logs/`) |
+| `AGY_BUS_DIR` | `~/.local/state/agy-bus` | Runtime state directory (`bus.db`, `host_state.json`, `worker.lock`, `logs/`) |
 | `AGY_POLL_INTERVAL` | `0.5` | Max idle poll interval in seconds (adaptive `0.05 → 0.1 → 0.25 → 0.5s`) |
 | `AGY_MAX_WORKERS` | `2` | Max concurrent commands across distinct Git worktree roots (when Git probing fails for a task, ancestor/descendant directories serialize conservatively) |
 | `AGY_MAX_WORKSPACE_PROBES_PER_TICK` | `16` | Max unique pending `cwd` directories probed for Git worktree root per Worker poll tick (`>= 1`); remaining unique directories defer to the next short poll cycle |
-| `AGY_TASK_TIMEOUT` | `120` | Worker-side fallback timeout (integer `>= 1`s, no 3600 upper cap) used only when a task record lacks an explicit timeout. MCP `run_host_command` omitting `timeout_seconds` always uses `120s` (explicit calls validate `1..3600`s); if a v0.3 plist retains `AGY_TASK_TIMEOUT=1800`, `agy-bus doctor` emits a non-blocking hint instead of overwriting it |
+| `AGY_TASK_TIMEOUT` | `120` | Worker-side fallback timeout (integer `>= 1`s, no 3600 upper cap) used only when a task record lacks an explicit timeout. MCP `run_host_command` omitting `timeout_seconds` always uses `120s` (explicit calls validate `0..3600`s; `0` inherits the Worker setting); if a v0.3 plist retains `AGY_TASK_TIMEOUT=1800`, `agy-bus doctor` emits a non-blocking hint instead of overwriting it |
 | `AGY_QUEUE_TTL` | `300` | Max queue wait before pending tasks auto-cancel |
 | `AGY_HEARTBEAT_INTERVAL` | `20.0` | Worker `host_state.json` heartbeat write interval in seconds (`>= 1.0`) |
 | `AGY_RETENTION_DAYS` | `14` | Auto-prune terminal tasks and logs older than N days (`>= 0`) |
