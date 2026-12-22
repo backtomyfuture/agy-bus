@@ -760,11 +760,15 @@ def test_t04_live_orphan_quarantines_workspace_across_restarts_and_auto_releases
             state_a = db.get_task(t_a["task_id"], bus_dir=bus_dir)
             assert state_a is not None and state_a["status"] == "pending"
 
-            host_info = mcp_server.get_host_info(cwd=str(work_a))
+            host_info_call = asyncio.run(mcp_server.get_host_info(cwd=str(work_a)))
+            assert host_info_call.isError is False
+            host_info = json.loads(host_info_call.content[0].text)
             assert host_info.get("cwd_quarantined") is True
             assert len(host_info.get("quarantined_workspaces", [])) == 1
 
-            status_a = asyncio.run(mcp_server.get_task_status(t_a["task_id"], wait_seconds=0))
+            status_a_call = asyncio.run(mcp_server.get_task_status(t_a["task_id"], wait_seconds=0))
+            assert status_a_call.isError is False
+            status_a = json.loads(status_a_call.content[0].text)
             assert "quarantined" in (status_a.get("hint") or "").lower()
         finally:
             w1.stop()
@@ -889,9 +893,13 @@ def test_t07_worker_queue_ttl_governs_mcp_enqueued_tasks(
     w, th = _start_worker_thread(cfg)
     try:
         # Block workspace for 2.2s, then enqueue second task via MCP Bridge (no bridge AGY_QUEUE_TTL).
-        t1 = asyncio.run(mcp_server.run_host_command("sleep 2.2 && echo first", str(work), wait_seconds=0))
+        t1_call = asyncio.run(mcp_server.run_host_command("sleep 2.2 && echo first", str(work), wait_seconds=0))
+        assert t1_call.isError is False
+        t1 = json.loads(t1_call.content[0].text)
         time.sleep(0.25)
-        t2 = asyncio.run(mcp_server.run_host_command("echo should-expire", str(work), wait_seconds=0))
+        t2_call = asyncio.run(mcp_server.run_host_command("echo should-expire", str(work), wait_seconds=0))
+        assert t2_call.isError is False
+        t2 = json.loads(t2_call.content[0].text)
         raw_t2 = db.get_task(t2["task_id"], bus_dir=bus_dir)
         assert raw_t2 is not None and raw_t2["queue_expires_at"] is None
 

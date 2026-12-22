@@ -6,22 +6,21 @@ Pure SQLite + read-only log/state access; never spawns subprocesses.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sqlite3
+import stat
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Annotated, Any, Callable, Literal, TypeVar
 
 from pydantic import Field
 
-try:
-    from mcp.server.mcpserver import MCPServer as FastMCP
-except ImportError:
-    from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
-
-from mcp.types import ToolAnnotations
+from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from agy_bus import __version__, db, env, output
 
@@ -118,44 +117,98 @@ def _explicit_queue_ttl() -> int | None:
         return None
 
 
+class _SafePrivateFileHandler(logging.FileHandler):
+    """Append-only file handler refusing symlinked dirs/files and non-regular files."""
+
+    def __init__(self, logs_dir: Path, filename: str = "mcp_server.log") -> None:
+        self._logs_dir = logs_dir
+        target = logs_dir / filename
+        super().__init__(str(target), mode="a", encoding="utf-8", delay=False)
+
+    def _open(self) -> Any:
+        if self._logs_dir.is_symlink():
+            raise OSError(f"Refusing symlinked logs directory: {self._logs_dir}")
+        self._logs_dir.mkdir(parents=True, exist_ok=True)
+        if self._logs_dir.is_symlink():
+            raise OSError(f"Refusing symlinked logs directory: {self._logs_dir}")
+        try:
+            os.chmod(self._logs_dir, 0o700)
+        except OSError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(self.baseFilename, flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Refusing non-regular MCP log file: {self.baseFilename}")
+            os.fchmod(fd, 0o600)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        return os.fdopen(fd, "a", encoding=self.encoding or "utf-8")
+
+
 def _configure_logging(*, attach_file: bool = False) -> None:
-    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setLevel(logging.WARNING)
+    handlers: list[logging.Handler] = [stderr_handler]
     skip_warning: str | None = None
     if attach_file:
         try:
             logs_dir = db.get_logs_dir()
-            if logs_dir.is_symlink():
-                skip_warning = f"Refusing symlinked logs directory for MCP log: {logs_dir}"
-            else:
-                logs_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.chmod(logs_dir, 0o700)
-                except OSError:
-                    pass
-                log_file = logs_dir / "mcp_server.log"
-                if log_file.is_symlink():
-                    skip_warning = f"Refusing symlinked MCP log file: {log_file}"
-                else:
-                    handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
-                    try:
-                        os.chmod(log_file, 0o600)
-                    except OSError:
-                        pass
-        except OSError:
-            pass
+            file_handler = _SafePrivateFileHandler(logs_dir, "mcp_server.log")
+            file_handler.setLevel(logging.INFO)
+            handlers.append(file_handler)
+        except OSError as exc:
+            skip_warning = f"Skipping MCP log file: {exc}"
     logging.basicConfig(
         level=logging.INFO,
         handlers=handlers,
         format="%(asctime)s [agy-bus-mcp] %(levelname)s %(name)s: %(message)s",
         force=True,
     )
+    logging.getLogger("mcp.server.lowlevel.server").setLevel(logging.WARNING)
+    logging.getLogger("mcp.server.fastmcp").setLevel(logging.WARNING)
     if skip_warning:
         logging.getLogger("agy_bus.mcp_server").warning("%s", skip_warning)
 
 
+def _create_mcp_server() -> FastMCP:
+    server = FastMCP("agy-bus", instructions=SERVER_INSTRUCTIONS)
+    server._mcp_server.version = __version__
+    return server
+
+
+def _dumps(obj: Any) -> str:
+    """Serialize JSON guaranteed to be valid UTF-8 (escapes lone UTF-16 surrogates)."""
+    text = json.dumps(obj, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(obj, ensure_ascii=True)
+    return text
+
+
+def _json_result(payload: dict[str, Any], *, is_error: bool = False) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=_dumps(payload))],
+        isError=is_error,
+    )
+
+
+def _json_list_result(items: list[dict[str, Any]]) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=_dumps(item)) for item in items],
+        isError=False,
+    )
+
+
 logger = logging.getLogger("agy_bus.mcp_server")
 
-mcp = FastMCP("agy-bus", instructions=SERVER_INSTRUCTIONS)
+mcp = _create_mcp_server()
 
 
 def _add_optional_fields(target: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
@@ -187,8 +240,51 @@ def _compute_worker_liveness(state: dict[str, Any] | None) -> tuple[bool, float 
     hb = _parse_iso_utc(state.get("heartbeat_at"))
     if hb is None:
         return False, None
-    age = max(0.0, (datetime.now(timezone.utc) - hb).total_seconds())
+    delta = (datetime.now(timezone.utc) - hb).total_seconds()
+    if delta < -60.0:
+        return False, None
+    age = max(0.0, delta)
     return age <= WORKER_HEARTBEAT_STALE_SECONDS, round(age, 1)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _parse_state_allowed_roots(raw_roots: Any) -> tuple[list[str], bool]:
+    """Validate allowed_roots strictly; any malformed entry invalidates the entire list."""
+    if not isinstance(raw_roots, list):
+        return [], True
+    roots: list[str] = []
+    for item in raw_roots:
+        if not isinstance(item, str) or _has_control_chars(item):
+            return [], True
+        try:
+            item.encode("utf-8")
+        except UnicodeEncodeError:
+            return [], True
+        stripped = item.strip()
+        if not stripped:
+            return [], True
+        expanded = os.path.expanduser(stripped)
+        if not os.path.isabs(expanded):
+            return [], True
+        roots.append(stripped)
+    return roots, False
+
+
+def _accepted_unknown_response(task_id: str, poll_error: str, *, deduplicated: bool) -> dict[str, Any]:
+    """Build a non-error post-enqueue response when subsequent status polling fails."""
+    unknown_res: dict[str, Any] = {
+        "accepted": True,
+        "task_id": task_id,
+        "status": "unknown",
+        "poll_error": poll_error,
+        "hint": "Command was enqueued. Poll get_task_status with this task_id. Do NOT re-run.",
+    }
+    if deduplicated:
+        unknown_res["deduplicated"] = True
+    return unknown_res
 
 
 def _is_version_compatible(bridge_ver: str, worker_ver: Any) -> bool:
@@ -222,25 +318,25 @@ def _find_matching_quarantine(
         ws = item.get("workspace_key")
         if not isinstance(ws, str) or not ws:
             continue
-        canon_ws = db.canonicalize_cwd(ws)
         try:
+            canon_ws = db.canonicalize_cwd(ws)
             if canon == canon_ws or os.path.commonpath([canon_ws, canon]) == canon_ws:
                 return item
-        except ValueError:
+        except (ValueError, OSError, UnicodeError):
             continue
     return None
 
 
-def _read_quarantined_workspaces() -> list[dict[str, Any]]:
+def _read_quarantined_workspaces(state: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     try:
         if db.get_db_path().is_file():
             with db.db_busy_timeout(_mcp_db_busy_timeout_ms(0.5)):
                 return db.list_quarantined_workspaces()
     except Exception:
         pass
-    state = db.read_host_state()
-    if isinstance(state, dict) and isinstance(state.get("quarantined_workspaces"), list):
-        return [q for q in state["quarantined_workspaces"] if isinstance(q, dict)]
+    cached = db.read_host_state() if state is None else state
+    if isinstance(cached, dict) and isinstance(cached.get("quarantined_workspaces"), list):
+        return [q for q in cached["quarantined_workspaces"] if isinstance(q, dict)]
     return []
 
 
@@ -284,18 +380,13 @@ def _build_hint(task: dict[str, Any], next_read: dict[str, Any] | None) -> str |
     return None
 
 
-@mcp.tool(
-    structured_output=False,
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
-)
-async def run_host_command(
-    command: Annotated[str, Field(description="Shell command run via /bin/bash -c.")],
-    cwd: Annotated[str, Field(description="Absolute working directory.")],
-    timeout_seconds: Annotated[int, Field(description="Timeout in seconds (1..3600).")] = 120,
-    wait_seconds: Annotated[int, Field(description="Wait seconds (0..max_wait; -1 default).")] = -1,
-    request_id: Annotated[str, Field(description="Optional idempotency key.")] = "",
-) -> dict[str, Any]:
-    """Run a shell command on the host Worker and wait briefly for its result."""
+async def _run_host_command_impl(
+    command: str,
+    cwd: str,
+    timeout_seconds: int = 120,
+    wait_seconds: int = -1,
+    request_id: str = "",
+) -> tuple[dict[str, Any], bool]:
     call_started = time.monotonic()
     max_wait = _max_wait_seconds()
     raw_wait = _default_wait_seconds() if wait_seconds < 0 else wait_seconds
@@ -313,14 +404,25 @@ async def run_host_command(
             busy_timeout_ms=_mcp_db_busy_timeout_ms(safe_wait if safe_wait > 0 else None),
         )
     except db.RequestIdConflictError as exc:
-        return {
-            "error": "request_id_conflict",
-            "existing_task_id": exc.existing_task_id,
-            "message": str(exc),
-        }
+        return (
+            {
+                "error": "request_id_conflict",
+                "existing_task_id": exc.existing_task_id,
+                "message": str(exc),
+            },
+            True,
+        )
+    except ValueError as exc:
+        return (
+            {
+                "error": "invalid_parameters",
+                "message": str(exc),
+            },
+            True,
+        )
     except sqlite3.OperationalError as exc:
         if _is_db_busy_error(exc):
-            return _db_busy_response("run_host_command")
+            return _db_busy_response("run_host_command"), True
         raise
 
     logger.info(
@@ -332,10 +434,32 @@ async def run_host_command(
     )
     if deduplicated or safe_wait > 0:
         status_deadline = deadline if task["status"] in ("pending", "running") else time.monotonic()
-        res = await _get_task_status_until(task["task_id"], deadline=status_deadline)
+        try:
+            res, status_is_error = await _get_task_status_until(task["task_id"], deadline=status_deadline)
+        except Exception as exc:
+            logger.exception(
+                "Post-enqueue status poll failed for %s (deduplicated=%s)",
+                task["task_id"],
+                deduplicated,
+            )
+            poll_error = (
+                "db_busy"
+                if (isinstance(exc, sqlite3.OperationalError) and _is_db_busy_error(exc))
+                else type(exc).__name__
+            )
+            return _accepted_unknown_response(task["task_id"], poll_error, deduplicated=deduplicated), False
+        if status_is_error and res.get("error") == "db_busy":
+            # Command is already committed in SQLite; keep task_id and never return
+            # isError=True or top-level retryable=True that could trigger re-execution.
+            logger.warning(
+                "Post-enqueue status poll hit db_busy for %s (deduplicated=%s)",
+                task["task_id"],
+                deduplicated,
+            )
+            return _accepted_unknown_response(task["task_id"], "db_busy", deduplicated=deduplicated), False
         if deduplicated:
             res["deduplicated"] = True
-        return res
+        return res, status_is_error
     response: dict[str, Any] = {
         "task_id": task["task_id"],
         "status": task["status"],
@@ -344,10 +468,32 @@ async def run_host_command(
     }
     if task.get("workspace_key"):
         response["workspace_key"] = task["workspace_key"]
-    return response
+    return response, False
 
 
-async def _get_task_status_until(task_id: str, *, deadline: float) -> dict[str, Any]:
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True),
+)
+async def run_host_command(
+    command: Annotated[str, Field(description="Shell command run via /bin/bash -c.")],
+    cwd: Annotated[str, Field(description="Absolute working directory.")],
+    timeout_seconds: Annotated[int, Field(description="Timeout in seconds (1..3600).")] = 120,
+    wait_seconds: Annotated[int, Field(description="Wait seconds (0..max_wait; -1 default).")] = -1,
+    request_id: Annotated[str, Field(description="Optional idempotency key.")] = "",
+) -> CallToolResult:
+    """Run a shell command on the host Worker and wait briefly for its result."""
+    payload, is_error = await _run_host_command_impl(
+        command=command,
+        cwd=cwd,
+        timeout_seconds=timeout_seconds,
+        wait_seconds=wait_seconds,
+        request_id=request_id,
+    )
+    return _json_result(payload, is_error=is_error)
+
+
+async def _get_task_status_until(task_id: str, *, deadline: float) -> tuple[dict[str, Any], bool]:
     loop_started = time.monotonic()
     try:
         remaining = max(0.0, deadline - time.monotonic())
@@ -371,21 +517,26 @@ async def _get_task_status_until(task_id: str, *, deadline: float) -> dict[str, 
             )
     except sqlite3.OperationalError as exc:
         if _is_db_busy_error(exc):
-            return _db_busy_response("get_task_status")
+            return _db_busy_response("get_task_status"), True
         raise
 
     if task is None:
-        return {
-            "found": False,
-            "task_id": task_id,
-            "error": f"Task not found: {task_id}",
-        }
+        return (
+            {
+                "found": False,
+                "task_id": task_id,
+                "error": "task_not_found",
+                "message": f"Task not found: {task_id}",
+            },
+            True,
+        )
 
     evidence = task.get("evidence") if isinstance(task.get("evidence"), dict) else None
     next_read = evidence.get("next_read") if evidence and isinstance(evidence.get("next_read"), dict) else None
     try:
         hint = await _run_db(_build_hint, task, next_read, busy_timeout_ms=_mcp_db_busy_timeout_ms(0.5))
-    except sqlite3.OperationalError:
+    except Exception as exc:
+        logger.warning("Failed building hint for task %s: %s", task["id"], exc)
         hint = None
 
     response: dict[str, Any] = {
@@ -415,7 +566,7 @@ async def _get_task_status_until(task_id: str, *, deadline: float) -> dict[str, 
             "hint": hint,
         },
     )
-    return response
+    return response, False
 
 
 @mcp.tool(
@@ -425,11 +576,12 @@ async def _get_task_status_until(task_id: str, *, deadline: float) -> dict[str, 
 async def get_task_status(
     task_id: Annotated[str, Field(description="Task ID.")],
     wait_seconds: Annotated[int, Field(description="Wait seconds (0..max_wait).")] = 0,
-) -> dict[str, Any]:
+) -> CallToolResult:
     """Check task status, exit code, bounded summary, and next_read range."""
     call_started = time.monotonic()
     safe_wait = max(0, min(int(wait_seconds), _max_wait_seconds()))
-    return await _get_task_status_until(task_id, deadline=call_started + safe_wait)
+    payload, is_error = await _get_task_status_until(task_id, deadline=call_started + safe_wait)
+    return _json_result(payload, is_error=is_error)
 
 
 @mcp.tool(
@@ -444,10 +596,10 @@ async def read_task_output(
     context_lines: Annotated[int, Field(description="Context lines (0..10).")] = 3,
     max_chars: Annotated[int, Field(description="Max chars (256..8000).")] = 4000,
     cursor: Annotated[str, Field(description="Next-page cursor.")] = "",
-) -> dict[str, Any]:
+) -> CallToolResult:
     """Read bounded slices or literal search matches from a task log."""
     try:
-        return await _run_db(
+        result = await _run_db(
             output.read_output,
             task_id,
             start_line,
@@ -459,44 +611,33 @@ async def read_task_output(
         )
     except sqlite3.OperationalError as exc:
         if _is_db_busy_error(exc):
-            return _db_busy_response("read_task_output")
+            return _json_result(_db_busy_response("read_task_output"), is_error=True)
         raise
+    return _json_result(result, is_error=bool(isinstance(result, dict) and result.get("error")))
 
 
 @mcp.tool(
     structured_output=False,
-    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False),
 )
-def cancel_task(
+async def cancel_task(
     task_id: Annotated[str, Field(description="Task ID to cancel.")],
-) -> dict[str, Any]:
+) -> CallToolResult:
     """Cancel a pending task or terminate a running task's process group."""
     try:
-        with db.db_busy_timeout(_mcp_db_busy_timeout_ms()):
-            result = db.cancel_task(task_id)
+        result = await _run_db(db.cancel_task, task_id)
     except sqlite3.OperationalError as exc:
         if _is_db_busy_error(exc):
-            return _db_busy_response("cancel_task")
+            return _json_result(_db_busy_response("cancel_task"), is_error=True)
         raise
     logger.info("Cancel request for %s -> %s", task_id, result["status"])
-    return result
+    if result.get("status") is None:
+        return _json_result({**result, "error": "task_not_found"}, is_error=True)
+    return _json_result(result, is_error=False)
 
 
-@mcp.tool(
-    structured_output=False,
-    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
-)
-def list_tasks(
-    limit: Annotated[int, Field(description="Max tasks (1..200).")] = 10,
-    status: Annotated[
-        Literal["", "pending", "running", "done", "failed", "cancelled", "timed_out", "interrupted"],
-        Field(description="Status filter."),
-    ] = "",
-    cwd: Annotated[str, Field(description="Directory filter.")] = "",
-) -> list[dict[str, Any]]:
-    """List recent tasks with optional status and cwd filters."""
-    with db.db_busy_timeout(_mcp_db_busy_timeout_ms()):
-        tasks = db.list_tasks(limit=limit, status=status or None, cwd=cwd or None)
+def _list_tasks_sync(limit: int, status: str, cwd: str) -> list[dict[str, Any]]:
+    tasks = db.list_tasks(limit=limit, status=status or None, cwd=cwd or None)
     overview: list[dict[str, Any]] = []
     for t in tasks:
         raw_prompt = " ".join((t.get("prompt") or "").split())
@@ -532,57 +673,147 @@ def list_tasks(
     structured_output=False,
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
 )
-def get_host_info(
-    cwd: Annotated[str, Field(description="Optional cwd to check.")] = "",
-    include_path: Annotated[bool, Field(description="Include Worker PATH.")] = False,
-) -> dict[str, Any]:
-    """Inspect Worker health, env source, version compatibility, and tool paths."""
-    state = db.read_host_state()
-    worker_alive, hb_age = _compute_worker_liveness(state)
-    host_path = state.get("path") if isinstance(state, dict) and isinstance(state.get("path"), str) else None
-    worker_version = state.get("worker_version") if isinstance(state, dict) else None
-    raw_roots = state.get("allowed_roots") if isinstance(state, dict) else None
-    allowed_roots_invalid = raw_roots is not None and not isinstance(raw_roots, list)
-    allowed_roots = (
-        [r for r in raw_roots if isinstance(r, str) and r.strip()]
-        if isinstance(raw_roots, list)
-        else []
-    )
+async def list_tasks(
+    limit: Annotated[int, Field(description="Max tasks (1..200).")] = 10,
+    status: Annotated[
+        Literal["", "pending", "running", "done", "failed", "cancelled", "timed_out", "interrupted"],
+        Field(description="Status filter."),
+    ] = "",
+    cwd: Annotated[str, Field(description="Directory filter.")] = "",
+) -> CallToolResult:
+    """List recent tasks with optional status and cwd filters."""
+    try:
+        overview = await _run_db(_list_tasks_sync, limit, status, cwd)
+    except ValueError as exc:
+        return _json_result({"error": "invalid_parameters", "message": str(exc)}, is_error=True)
+    except sqlite3.OperationalError as exc:
+        if _is_db_busy_error(exc):
+            return _json_result(_db_busy_response("list_tasks"), is_error=True)
+        raise
+    return _json_list_result(overview)
 
-    quarantined = _read_quarantined_workspaces()
+
+def _get_host_info_sync(cwd: str, include_path: bool) -> tuple[dict[str, Any], bool]:
+    has_cwd = False
+    if cwd:
+        if _has_control_chars(cwd):
+            return (
+                {
+                    "error": "invalid_parameters",
+                    "message": "cwd must not contain control characters",
+                },
+                True,
+            )
+        try:
+            cwd.encode("utf-8")
+        except UnicodeEncodeError:
+            return (
+                {
+                    "error": "invalid_parameters",
+                    "message": "cwd must be valid UTF-8 (no lone surrogates)",
+                },
+                True,
+            )
+        if cwd.strip():
+            expanded_cwd = os.path.expanduser(cwd.strip())
+            if not os.path.isabs(expanded_cwd):
+                return (
+                    {
+                        "error": "invalid_parameters",
+                        "message": f"cwd must be an absolute path, got: {cwd!r}",
+                    },
+                    True,
+                )
+            has_cwd = True
+
+    state = db.read_host_state()
+    state_valid = isinstance(state, dict)
+    worker_alive, hb_age = _compute_worker_liveness(state if state_valid else None)
+    host_path = state.get("path") if state_valid and isinstance(state.get("path"), str) else None
+    worker_version = state.get("worker_version") if state_valid else None
+    has_allowed_roots_key = state_valid and "allowed_roots" in state
+    if has_allowed_roots_key:
+        allowed_roots, allowed_roots_invalid = _parse_state_allowed_roots(state.get("allowed_roots"))
+    else:
+        allowed_roots, allowed_roots_invalid = [], False
+    allowed_roots_known = worker_alive and has_allowed_roots_key and not allowed_roots_invalid
+
+    if worker_alive and host_path and host_path.strip():
+        tools: dict[str, str | None] = env.resolve_tools(env_path=host_path)
+        tools_unknown = False
+    else:
+        tools = {}
+        tools_unknown = True
+
+    quarantined = _read_quarantined_workspaces(state if state_valid else None)
     info: dict[str, Any] = {
         "worker_alive": worker_alive,
         "bridge_version": __version__,
         "version_compatible": _is_version_compatible(__version__, worker_version),
         "bus_dir": str(db.get_bus_dir()),
-        "tools": env.resolve_tools(env_path=host_path),
+        "max_wait_seconds": _max_wait_seconds(),
+        "default_wait_seconds": _default_wait_seconds(),
+        "tools": tools,
     }
+    if tools_unknown:
+        info["tools_unknown"] = True
+    raw_allow = state.get("allow_host_commands") if (worker_alive and state_valid) else None
+    if isinstance(raw_allow, bool):
+        info["allow_host_commands"] = raw_allow
+
+    is_degraded = bool(state.get("degraded")) if (worker_alive and state_valid) else False
+    raw_pending = state.get("pending_completions") if (worker_alive and state_valid) else None
+    pending_completions = (
+        raw_pending
+        if isinstance(raw_pending, int) and not isinstance(raw_pending, bool) and raw_pending > 0
+        else None
+    )
     _add_optional_fields(
         info,
         {
             "worker_version": worker_version,
-            "worker_pid": state.get("worker_pid") if state else None,
+            "worker_pid": state.get("worker_pid") if state_valid else None,
             "heartbeat_age_seconds": hb_age,
-            "shell": state.get("shell") if state else None,
-            "env_source": state.get("env_source") if state else None,
-            "env_degraded": state.get("env_degraded") if state else None,
-            "env_degraded_reason": state.get("env_degraded_reason") if state else None,
-            "env_refreshed_at": state.get("env_refreshed_at") if state else None,
-            "active_tasks": state.get("active_tasks") if state else None,
+            "shell": state.get("shell") if state_valid else None,
+            "env_source": state.get("env_source") if state_valid else None,
+            "env_degraded": state.get("env_degraded") if state_valid else None,
+            "env_degraded_reason": state.get("env_degraded_reason") if state_valid else None,
+            "env_refreshed_at": state.get("env_refreshed_at") if state_valid else None,
+            "active_tasks": state.get("active_tasks") if state_valid else None,
+            "default_task_timeout": state.get("default_task_timeout") if (worker_alive and state_valid) else None,
+            "queue_ttl": state.get("queue_ttl") if (worker_alive and state_valid) else None,
+            "degraded": is_degraded,
+            "pending_completions": pending_completions,
+            "last_persistence_error": state.get("last_persistence_error") if is_degraded else None,
             "quarantined_workspaces": quarantined or None,
-            "allowed_roots": allowed_roots or None,
+            "allowed_roots": allowed_roots if (worker_alive and not allowed_roots_invalid and allowed_roots) else None,
             "allowed_roots_invalid": allowed_roots_invalid or None,
         },
     )
-    if cwd and cwd.strip():
+    if has_cwd:
         info["cwd"] = db.canonicalize_cwd(cwd)
-        if not allowed_roots_invalid:
+        if allowed_roots_known:
             info["cwd_allowed"] = env.is_cwd_allowed(cwd, allowed_roots)
+        else:
+            info["cwd_allowed_unknown"] = True
         if _find_matching_quarantine(cwd, quarantined) is not None:
             info["cwd_quarantined"] = True
     if include_path and host_path:
         info["path"] = host_path
-    return info
+    return info, False
+
+
+@mcp.tool(
+    structured_output=False,
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+)
+async def get_host_info(
+    cwd: Annotated[str, Field(description="Optional cwd to check.")] = "",
+    include_path: Annotated[bool, Field(description="Include Worker PATH.")] = False,
+) -> CallToolResult:
+    """Inspect Worker health, env source, version compatibility, and tool paths."""
+    info, is_error = await asyncio.to_thread(_get_host_info_sync, cwd, include_path)
+    return _json_result(info, is_error=is_error)
 
 
 def main() -> None:
@@ -590,7 +821,8 @@ def main() -> None:
     _configure_logging(attach_file=True)
     logger.info("Starting agy-bus-mcp v%s (pid=%s, bus_dir=%s)", __version__, os.getpid(), db.get_bus_dir())
     try:
-        db.init_db()
+        with db.db_busy_timeout(_mcp_db_busy_timeout_ms()):
+            db.init_db()
         logger.info("SQLite initialized; entering stdio loop")
         mcp.run(transport="stdio")
     except Exception:
