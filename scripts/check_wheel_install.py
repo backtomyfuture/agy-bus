@@ -34,11 +34,19 @@ def main() -> None:
         subprocess.run([str(binary / "agy-bus"), "install-service", "--no-load"], cwd=root, env=env, check=True)
         config = plistlib.loads((root / "worker.plist").read_bytes())
         bus_dir = home / ".local" / "state" / "agy-bus"
-        assert config["ProgramArguments"] == [str(binary / "agy-bus-worker")]
-        assert config["EnvironmentVariables"]["AGY_BUS_DIR"] == str(bus_dir)
+        arguments = config["ProgramArguments"]
+        expected_worker = binary / "agy-bus-worker"
+        assert len(arguments) == 1 and Path(arguments[0]).samefile(expected_worker), (
+            f"Worker mismatch: actual={arguments!r}, expected={str(expected_worker)!r}"
+        )
+        actual_bus = Path(config["EnvironmentVariables"]["AGY_BUS_DIR"])
+        assert actual_bus.resolve() == bus_dir.resolve(), f"Bus mismatch: actual={actual_bus}, expected={bus_dir}"
         subprocess.run([str(python), "-c", "from agy_bus import db; db.init_db()"], cwd=root, env=env, check=True)
         result = subprocess.run([str(binary / "agy-bus"), "doctor", "--read-only", "--json"], cwd=root, env=env, check=True, capture_output=True, text=True)
-        assert json.loads(result.stdout)["bus_dir"] == str(bus_dir)
+        actual_doctor_bus = Path(json.loads(result.stdout)["bus_dir"])
+        assert actual_doctor_bus.resolve() == bus_dir.resolve(), (
+            f"Doctor bus mismatch: actual={actual_doctor_bus}, expected={bus_dir}"
+        )
         print("Wheel installation and shared state verified")
 
 
