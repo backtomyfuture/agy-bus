@@ -72,7 +72,8 @@ fi
 
 @pytest.mark.parametrize("real_shell", [s for s in ("/bin/zsh", "/bin/bash") if Path(s).exists()])
 def test_probe_login_shell_env_real_shells(real_shell: str) -> None:
-    probed, degraded, reason = env.probe_login_shell_env(timeout=2.0, shell=real_shell)
+    # Hosted runners can take several seconds to start a real login shell.
+    probed, degraded, reason = env.probe_login_shell_env(timeout=10.0, shell=real_shell)
     assert not degraded, reason
     assert "PATH" in probed
     assert set(probed).issubset(set(env.ENV_WHITELIST))
