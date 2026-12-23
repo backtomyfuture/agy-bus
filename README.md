@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.backtomyfuture/agy-bus -->
+
 <div align="center">
 
 <img src="assets/banner.jpg" alt="agy-bus — Host Command MCP for Gemini Desktop on macOS" width="100%" />
@@ -10,7 +12,7 @@
 
 **No `agy` CLI required.**
 
-[![Version](https://img.shields.io/badge/Version-v2.0.3-0EA5E9?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.1.0-0EA5E9?style=flat-square)](./CHANGELOG.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/backtomyfuture/agy-bus/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/backtomyfuture/agy-bus/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![MCP Stdio](https://img.shields.io/badge/MCP-Stdio%20%C2%B7%206%20Tools-818CF8?style=flat-square)](https://modelcontextprotocol.io/)
@@ -49,7 +51,7 @@ Gemini Desktop's Task Mode excels at reading and editing local repositories nati
 
 ## Architecture
 
-<img src="assets/architecture.svg" alt="agy-bus v2.0.3 Architecture Diagram" width="100%" />
+<img src="assets/architecture.svg" alt="agy-bus v2.1.0 Architecture Diagram" width="100%" />
 
 ### Key Design Highlights
 
@@ -202,7 +204,7 @@ Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool
 ```json
 {
   "worker_alive": true,
-  "bridge_version": "2.0.3",
+  "bridge_version": "2.1.0",
   "version_compatible": true,
   "bus_dir": "/Users/you/.agy-bus/.agy_bus",
   "max_wait_seconds": 17,
@@ -216,7 +218,7 @@ Verify all checks are green (`worker_alive`, `version_compatible`, Homebrew tool
     "uv": "/Users/you/.local/bin/uv"
   },
   "allow_host_commands": true,
-  "worker_version": "2.0.3",
+  "worker_version": "2.1.0",
   "worker_pid": 57990,
   "heartbeat_age_seconds": 4.2,
   "shell": "/bin/zsh",

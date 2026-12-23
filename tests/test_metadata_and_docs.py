@@ -108,7 +108,7 @@ def _check_yaml_no_tabs_and_basic_indent(text: str, path: Path) -> None:
 
 def test_version_consistency_across_repo() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == __version__ == "2.0.3"
+    assert pyproject["project"]["version"] == __version__ == "2.1.0"
     dev_deps = " ".join(pyproject["dependency-groups"]["dev"])
     lint_deps = " ".join(pyproject["dependency-groups"]["lint"])
     assert "ruff" not in dev_deps, "ruff must stay in the optional lint group, not dev"
@@ -138,11 +138,15 @@ def test_version_consistency_across_repo() -> None:
     assert f"## [{__version__}] - " in changelog
 
 
-def test_server_json_schema_and_no_pypi_packages() -> None:
+def test_server_json_schema_and_pypi_package() -> None:
     data = json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
     for key in ("$schema", "name", "description", "version", "websiteUrl", "repository"):
         assert key in data and data[key], f"Missing required server.json key: {key}"
-    assert "packages" not in data, "PyPI packages are deferred until v2.1.0"
+    package = data["packages"][0]
+    assert package["registryType"] == "pypi"
+    assert package["identifier"] == "agy-bus" and package["version"] == __version__
+    assert package["packageArguments"] == [{"type": "positional", "value": "mcp"}]
+    assert f"mcp-name: {data['name']}" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert isinstance(data["repository"], dict)
     assert data["repository"].get("source") == "github"
     assert data["repository"].get("url", "").startswith("https://github.com/")
