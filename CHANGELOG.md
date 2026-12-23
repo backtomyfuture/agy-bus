@@ -4,6 +4,14 @@ All notable changes to `agy-bus` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-23
+
+### Changed
+
+- Support wheel installations with bundled LaunchAgent resources and a separate user state directory, while detecting recognized legacy databases and rejecting ambiguous locations.
+- Permit `timeout_seconds=0` to inherit the Worker timeout; omitted values remain 120 seconds for compatibility.
+- Verify isolated wheel installation and shared state in CI.
+
 ## [2.0.3] - 2026-12-22
 
 ### Added

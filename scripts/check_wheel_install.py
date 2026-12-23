@@ -6,11 +6,14 @@ import os
 import plistlib
 import subprocess
 import tempfile
+import tomllib
 from pathlib import Path
 
 
 def main() -> None:
-    wheels = list((Path(__file__).resolve().parents[1] / "dist").glob("agy_bus-*.whl"))
+    root_dir = Path(__file__).resolve().parents[1]
+    version = tomllib.loads((root_dir / "pyproject.toml").read_text())["project"]["version"]
+    wheels = list((root_dir / "dist").glob(f"agy_bus-{version}-*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"Expected one wheel, found {len(wheels)}")
     with tempfile.TemporaryDirectory(prefix="agy-bus-wheel-") as temp:
